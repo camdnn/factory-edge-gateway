@@ -56,8 +56,10 @@
   .cycles { margin-top: 24px; }
   .cycles td { vertical-align: middle; }
   .bars { display: flex; align-items: flex-end; gap: 3px; height: 28px; }
-  .bars span { width: 8px; border-radius: 2px 2px 0 0; background: var(--fg); }
-  .bars span.learning { background: var(--off); } .bars span.interrupted { background: var(--bad); }
+  .bars span { width: 8px; border-radius: 2px 2px 0 0; background: var(--off); }
+  .bars .Normal { background: var(--ok); } .bars .Slow, .bars .Fast { background: var(--warn); } .bars .Interrupted { background: var(--bad); }
+  .health { font-weight: 600; }
+  .health.Normal { color: var(--ok); } .health.Slow, .health.Fast { color: var(--warn); } .health.Interrupted { color: var(--bad); } .health.Learning { color: var(--muted); font-weight: 400; }
 
   .sub, .ev, td { overflow-wrap: anywhere; }
   @media (max-width: 1000px) {
@@ -84,7 +86,7 @@
     <section class="cycles" aria-label="Cycle monitor">
       <h3>Cycle monitor</h3>
       <table>
-        <thead><tr><th>Machine</th><th>Program</th><th>Latest cycle</th><th>Learning</th><th>Last 10 cycles</th></tr></thead>
+        <thead><tr><th>Machine</th><th>Program</th><th>Latest vs Baseline</th><th>Cycle health</th><th>Last 10 cycles</th></tr></thead>
         <tbody id="cycles"></tbody>
       </table>
     </section>
@@ -139,12 +141,16 @@ function renderCycles(ms, cs) {
     const rows = cs.filter(c => c.machine === n);
     if (!rows.length) return [`<tr><td class="name">${esc(n)}</td><td colspan="4" class="muted">No cycles yet.</td></tr>`];
     return rows.map(c => {
-      const learnt = c.learning >= c.learn_from;
+      const latest = c.recent[0];
       const last = [...c.recent].reverse(); // oldest first, so the newest bar is on the right
       const longest = Math.max(...last.map(r => r.seconds));
-      const bars = last.map(r => `<span class="${r.interrupted ? "interrupted" : learnt ? "" : "learning"}" style="height:${Math.max(4, r.seconds / longest * 100)}%" title="${duration(r.seconds)}${r.interrupted ? " · Interrupted" : ""}"></span>`).join("");
-      return `<tr><td class="name">${esc(n)}</td><td>${esc(c.program)}</td><td class="num">${duration(c.recent[0].seconds)}</td>
-        <td class="muted">${learnt ? "Learning complete" : "Learning"} (${c.learning}/${c.learn_from})</td><td><div class="bars">${bars}</div></td></tr>`;
+      const bars = last.map(r => `<span class="${r.health}" style="height:${Math.max(4, r.seconds / longest * 100)}%" title="${duration(r.seconds)} · ${r.health}"></span>`).join("");
+      // while Learning, say how far it has got, even when the latest Cycle was Interrupted
+      const learning = c.baseline ? "" : `Learning (${c.learning}/${c.learn_from})`;
+      const health = latest.health === "Learning" ? learning : latest.health + (learning ? ` <span class="muted">· ${learning}</span>` : "");
+      return `<tr><td class="name">${esc(n)}</td><td>${esc(c.program)}</td>
+        <td class="num">${duration(latest.seconds)}${c.baseline ? ` <span class="muted">vs ${duration(c.baseline)}</span>` : ""}</td>
+        <td class="health ${latest.health}">${health}</td><td><div class="bars">${bars}</div></td></tr>`;
     });
   }).join("") || `<tr><td colspan="5" class="muted">No machines yet.</td></tr>`;
 }

@@ -49,7 +49,7 @@ How well one Cycle went, judged by its time against its Program's Baseline: Norm
 _Avoid_: Cycle status, performance
 
 **Baseline**:
-A Program's normal Cycle time: the median of the first 10 Cycles after it was started, which are assumed healthy. Once learned it is fixed; Cycle results never change it, and it is only learned again when someone deliberately resets it.
+A Program's normal Cycle time: the median of the first 10 non-Interrupted Cycles after it was started, which are assumed healthy. A Cycle more than 15% longer than it is Slow, more than 15% shorter Fast, otherwise Normal. Once learned it is fixed; Cycle results never change it, and it is only learned again when someone deliberately resets it.
 _Avoid_: Target, expected time, average
 
 **Drifting**:

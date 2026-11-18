@@ -57,6 +57,12 @@ CREATE TABLE IF NOT EXISTS cycle_progress (
 	after   INTEGER NOT NULL, -- observations rowid worked through; rowids only grow, as Count relies on too
 	state   TEXT NOT NULL     -- CycleProgress as JSON
 );
+-- a Baseline is fixed once learned (see GLOSSARY.md), so it is never overwritten
+CREATE TABLE IF NOT EXISTS baselines (
+	machine TEXT NOT NULL, program TEXT NOT NULL,
+	nanos INTEGER NOT NULL, learned_at TEXT NOT NULL, learned_from INTEGER NOT NULL,
+	PRIMARY KEY (machine, program)
+);
 CREATE INDEX IF NOT EXISTS cycles_program ON cycles (machine, program, end);
 CREATE INDEX IF NOT EXISTS status_changes_machine ON status_changes (machine);
 CREATE INDEX IF NOT EXISTS status_changes_at ON status_changes (at);
@@ -556,10 +562,11 @@ type LateGap struct {
 	Parts   []time.Time
 }
 
-// SaveCycles deletes the Cycle spanning each late Gap, then stores new Cycles
-// and each machine's progress, all together, so a restart neither loses nor
-// repeats a Cycle or a correction. A Cycle already stored is ignored.
-func (s *Store) SaveCycles(late []LateGap, cycles []Cycle, progress map[string]CycleProgress) error {
+// SaveCycles deletes the Cycle spanning each late Gap, then stores new Cycles,
+// each machine's progress and newly learned Baselines, all together, so a restart
+// neither loses nor repeats a Cycle, a correction or a Baseline. A Cycle already
+// stored is ignored, and so is a Baseline for a Program that already has one.
+func (s *Store) SaveCycles(late []LateGap, cycles []Cycle, progress map[string]CycleProgress, baselines []Baseline) error {
 	tx, err := s.db.Begin()
 	if err != nil {
 		return err
@@ -597,7 +604,76 @@ func (s *Store) SaveCycles(late []LateGap, cycles []Cycle, progress map[string]C
 			return err
 		}
 	}
+	for _, b := range baselines {
+		if _, err := tx.Exec(`INSERT OR IGNORE INTO baselines VALUES (?,?,?,?,?)`, b.Machine, b.Program,
+			int64(b.Time), b.LearnedAt.UTC().Format(tsFormat), b.LearnedFrom); err != nil {
+			return err
+		}
+	}
 	return tx.Commit()
+}
+
+// Learning is what each machine's Baselines are learned from: the Baselines
+// learned so far, and for each Program without one its first cyclesToLearn
+// non-Interrupted Cycles, oldest first.
+func (s *Store) Learning() (map[string]Learning, error) {
+	out := map[string]Learning{}
+	of := func(machine string) Learning {
+		l := out[machine]
+		if l.Baselines == nil {
+			l = Learning{Baselines: map[string]Baseline{}, Cycles: map[string][]Cycle{}}
+		}
+		return l
+	}
+	rows, err := s.db.Query(`SELECT machine, program, nanos, learned_at, learned_from FROM baselines`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var b Baseline
+		var nanos int64
+		var ts string
+		if err := rows.Scan(&b.Machine, &b.Program, &nanos, &ts, &b.LearnedFrom); err != nil {
+			return nil, err
+		}
+		b.Time = time.Duration(nanos)
+		if b.LearnedAt, err = time.Parse(tsFormat, ts); err != nil {
+			return nil, fmt.Errorf("baseline of %s %s: %w", b.Machine, b.Program, err)
+		}
+		l := of(b.Machine)
+		l.Baselines[b.Program] = b
+		out[b.Machine] = l
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+
+	rows, err = s.db.Query(`SELECT machine, program, start, end FROM (
+			SELECT *, ROW_NUMBER() OVER (PARTITION BY machine, program ORDER BY end) AS n FROM cycles
+			WHERE NOT interrupted AND NOT EXISTS (SELECT 1 FROM baselines b WHERE b.machine = cycles.machine AND b.program = cycles.program)
+		) WHERE n <= ? ORDER BY end`, cyclesToLearn)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var c Cycle
+		var start, end string
+		if err := rows.Scan(&c.Machine, &c.Program, &start, &end); err != nil {
+			return nil, err
+		}
+		if c.Start, err = time.Parse(tsFormat, start); err != nil {
+			return nil, fmt.Errorf("cycle of %s: %w", c.Machine, err)
+		}
+		if c.End, err = time.Parse(tsFormat, end); err != nil {
+			return nil, fmt.Errorf("cycle of %s: %w", c.Machine, err)
+		}
+		l := of(c.Machine)
+		l.Cycles[c.Program] = append(l.Cycles[c.Program], c)
+		out[c.Machine] = l
+	}
+	return out, rows.Err()
 }
 
 // ProgramKey names one Program on one machine.

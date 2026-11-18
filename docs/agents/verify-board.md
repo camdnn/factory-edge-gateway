@@ -44,28 +44,32 @@ The last two cases change local data: a Gap event lands on `pipeline.gaps`, and 
 Unit tests cover the Cycle rules (`cmd/consumer/cycles_test.go`) and housekeeping working through stored observations (`cmd/consumer/store_test.go`). These steps check the real feed, a restart and a rebuild. Run the consumer as the README does, with `-continuous-cycle-timing=OKUMA`, and read Cycles from the board or the database:
 
 ```sh
-curl -s localhost:8090/api/board | jq -c '.cycles[] | {machine, program, learning, seconds: [.recent[].seconds | floor]}'
+curl -s localhost:8090/api/board | jq -c '.cycles[] | {machine, program, learning, baseline, seconds: [.recent[].seconds | floor], health: [.recent[].health]}'
 sqlite3 observations.db "SELECT count(*), sum(length(program||start||end||interrupted)) FROM cycles"   # a fingerprint of every Cycle
+sqlite3 observations.db "SELECT machine, program, nanos/1e9, learned_at, learned_from FROM baselines"
 ```
 
 | Case | Setup | Expect |
 | --- | --- | --- |
 | Live feed | Let the consumer run through at least one Okuma loop (about 25 minutes) | One row per Okuma Program, typically TRAN about 19 s, HOB about 3m25s, 4B about 9m49s and 1E about 10m56s; no Mazak rows |
 | Restart | Take the fingerprint, stop the consumer, start it again, wait a few seconds | The same fingerprint, unless a part finished meanwhile |
-| Rebuild | With the consumer running, `sqlite3 -cmd ".timeout 5000" observations.db "DELETE FROM cycles; DELETE FROM cycle_progress"`, wait a few seconds | The same fingerprint: housekeeping works through the stored observations again on its next tick |
+| Rebuild | With the consumer running, `sqlite3 -cmd ".timeout 5000" observations.db "DELETE FROM cycles; DELETE FROM cycle_progress"`, wait a few seconds | The same fingerprint: housekeeping works through the stored observations again on its next tick. The Baselines are unchanged: a rebuild never learns them again |
+| Baselines | A database whose Programs already have 10 non-Interrupted Cycles but no Baselines (one stored before Baselines existed) | Every such Program has a Baseline on the first tick, learned from 10 Cycles, close to its typical time above |
 
 ### Cycle monitor
 
 The board's **Cycle monitor** section, below the machines table, draws the same `cycles` rows. On the live feed, look for:
 
-- One row per Okuma Program, each showing the Program, its latest Cycle time (e.g. `19s`, `10m 56s`) and its last 10 Cycles as bars, oldest on the left, scaled to the row's longest Cycle.
+- One row per Okuma Program, each showing the Program, its latest Cycle time against its Baseline (e.g. `10m 56s vs 10m 55s`, just `19s` while Learning), the latest Cycle's health and its last 10 Cycles as bars, oldest on the left, scaled to the row's longest Cycle.
 - One `Mazak` row reading "No cycles yet.": its part count never increases.
-- "Learning (n/10)" and grey bars while a Program has fewer than 10 non-Interrupted Cycles, and red bars for Interrupted Cycles. Once a Program has 10, its row reads "Learning complete (10/10)"; on the live Okuma feed every Program gets there within a few hours. Grey is decided per row: once a Program reaches 10/10, its earlier Learning bars turn the normal colour, because `cycles` carries no per-Cycle health yet.
+- "Learning (n/10)" and grey bars while a Program has no Baseline. Once it has one, the latest Cycle reads Normal, Slow or Fast, and bars are green for Normal, yellow for Slow and Fast and red for Interrupted. The Cycles a Baseline was learned from stay grey. On the live Okuma feed every Program has its Baseline within a few hours, and nearly every Cycle is Normal.
 - No buttons, links or other controls: the board is read-only.
 - Machine names read as the agents report them, so `SIM-MILL` sits apart from `OKUMA` and `Mazak`.
 
 A single Cycle much longer than the rest (such as an hours-long Cycle of the TRAN Program) flattens that row's other bars. That is the scaling working, not a bug.
 
 A rebuild covers only observations still within the 7-day retention, so Cycles older than that are lost for good once cleared. A Gap starts a new batch (ADR 0004), so no Cycle is ever timed across one: a Cycle far longer than its Program's normal time is real, not a Gap. A Gap can reach the consumer in a later Kafka fetch than the observations after it, after housekeeping has worked past them. Housekeeping then deletes the one Cycle per machine that spans the Gap, and starts a new batch if a machine is still timing from a part before it (ADR 0006), so no rebuild is needed.
+
+Checked on 2026-11-17 against a copy of the same database: all 4 Programs had a Baseline on the first tick (TRAN 18.9 s, HOB 3m25s, 4B 9m49s, 1E 10m56s), every recent Cycle Normal, and the same 206 Cycles and Baselines after a rebuild.
 
 Checked on 2026-11-11 against a copy of a database holding observations from 2026-11-10 to 2026-11-11: 208 Okuma Cycles in 4 Programs, none Interrupted, and the same 208 after a restart and after a rebuild. Rebuilt on the same copy once a Gap started a new batch: 206 Cycles, the 7.9 h and 1.9 h Cycles across that day's two Gaps gone, every other Cycle within a second of its Program's normal time.

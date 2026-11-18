@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -226,10 +227,10 @@ func TestStoreCyclesAndProgressRoundTrip(t *testing.T) {
 	if got, err := s.CycleProgress(); err != nil || len(got) != 0 {
 		t.Fatalf("CycleProgress on empty store = %v, %v; want none", got, err)
 	}
-	if err := s.SaveCycles(nil, cycles, map[string]CycleProgress{"OKUMA": progress}); err != nil {
+	if err := s.SaveCycles(nil, cycles, map[string]CycleProgress{"OKUMA": progress}, nil); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.SaveCycles(nil, cycles[1:], map[string]CycleProgress{"OKUMA": progress}); err != nil { // saved again after a crash
+	if err := s.SaveCycles(nil, cycles[1:], map[string]CycleProgress{"OKUMA": progress}, nil); err != nil { // saved again after a crash
 		t.Fatal(err)
 	}
 
@@ -261,7 +262,7 @@ func TestStoreRecentCyclesPerProgram(t *testing.T) {
 			Cycle{Machine: "OKUMA", Program: "TRAN", Start: start, End: start.Add(time.Duration(17+i) * time.Second)},
 			Cycle{Machine: "SIM", Program: "TRAN", Start: start, End: start.Add(20 * time.Second), Interrupted: i == 0})
 	}
-	if err := s.SaveCycles(nil, cycles, nil); err != nil {
+	if err := s.SaveCycles(nil, cycles, nil, nil); err != nil {
 		t.Fatal(err)
 	}
 	recent, counts, err := s.RecentCycles(2)
@@ -752,11 +753,128 @@ func TestFindNewCyclesLateGapUnevenChecks(t *testing.T) {
 	okuma, mz := progress["OKUMA"], progress["MAZAK"]
 	okuma.GapsSeen, mz.GapsSeen = 0, stored[0].Row
 	wrong := Cycle{Machine: "OKUMA", Start: t0.Add(10*time.Minute + 56*time.Second), End: t0.Add(7*time.Hour + 56*time.Minute)}
-	if err := s.SaveCycles(nil, []Cycle{wrong}, map[string]CycleProgress{"OKUMA": okuma, "MAZAK": mz}); err != nil {
+	if err := s.SaveCycles(nil, []Cycle{wrong}, map[string]CycleProgress{"OKUMA": okuma, "MAZAK": mz}, nil); err != nil {
 		t.Fatal(err)
 	}
 	wantCycles(t, s, "[ 10m56s M1 7h55m0s  7h45m4s  10m56s]")
 
 	housekeepEach(t, s, nothing)
 	wantCycles(t, s, "[ 10m56s M1 7h55m0s  10m56s]")
+}
+
+func TestStoreBaselinesRoundTrip(t *testing.T) {
+	s := openTestStore(t)
+	hob := Baseline{Machine: "OKUMA", Program: "HOB", Time: 3*time.Minute + 25500*time.Millisecond,
+		LearnedAt: time.Date(2026, 11, 10, 6, 12, 0, 0, time.UTC), LearnedFrom: 10}
+	var cycles []Cycle
+	for i := range 12 {
+		start := t0.Add(time.Duration(i) * time.Minute)
+		cycles = append(cycles, Cycle{Machine: "OKUMA", Program: "TRAN", Start: start, End: start.Add(time.Duration(10+i) * time.Second), Interrupted: i == 1})
+	}
+	one := Cycle{Machine: "OKUMA", Program: "1E", Start: t0, End: t0.Add(10*time.Minute + 56*time.Second)}
+	if err := s.SaveCycles(nil, append(cycles, one), nil, []Baseline{hob}); err != nil {
+		t.Fatal(err)
+	}
+	relearnt := hob
+	relearnt.Time = time.Hour
+	if err := s.SaveCycles(nil, nil, nil, []Baseline{relearnt}); err != nil { // fixed once learned
+		t.Fatal(err)
+	}
+
+	got, err := s.Learning()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if b := got["OKUMA"].Baselines; !reflect.DeepEqual(b, map[string]Baseline{"HOB": hob}) {
+		t.Errorf("Baselines = %+v, want %+v", b, hob)
+	}
+	learnFrom := got["OKUMA"].Cycles
+	if want := "[TRAN 10s TRAN 12s TRAN 13s TRAN 14s TRAN 15s TRAN 16s TRAN 17s TRAN 18s TRAN 19s TRAN 20s]"; show(learnFrom["TRAN"]) != want {
+		t.Errorf("TRAN Cycles to learn from = %s, want the first 10 non-Interrupted, oldest first: %s", show(learnFrom["TRAN"]), want)
+	}
+	if want := "[1E 10m56s]"; show(learnFrom["1E"]) != want {
+		t.Errorf("1E Cycles to learn from = %s, want %s", show(learnFrom["1E"]), want)
+	}
+	if len(learnFrom) != 2 {
+		t.Errorf("Cycles to learn from for %d Programs, want 2: HOB has its Baseline", len(learnFrom))
+	}
+}
+
+// numberedFrom gives obs consecutive sequences in instance 1, from from.
+func numberedFrom(obs []mtconnect.Observation, from uint64) []mtconnect.Observation {
+	var out []mtconnect.Observation
+	for i, o := range obs {
+		out = append(out, numbered(1, from+uint64(i), o))
+	}
+	return out
+}
+
+// wantBaseline checks the Baseline stored for OKUMA's P1.
+func wantBaseline(t *testing.T, s *Store, want Baseline) {
+	t.Helper()
+	l, err := s.Learning()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := l["OKUMA"].Baselines["P1"]; got != want {
+		t.Errorf("Baseline = %+v, want %+v", got, want)
+	}
+}
+
+// Housekeeping learns a Baseline a few observations at a time, across ticks.
+func TestFindNewCyclesLearns(t *testing.T) {
+	s := openTestStore(t)
+	if _, err := s.Insert(numberedFrom(timed(600, 590, 610, -60, 620, 580, 605, 595, 900, 300, 615, 700), 1), t0); err != nil {
+		t.Fatal(err)
+	}
+	for range 10 {
+		if err := findNewCycles(s, nil, 3); err != nil {
+			t.Fatal(err)
+		}
+	}
+	wantBaseline(t, s, Baseline{Machine: "OKUMA", Program: "P1", Time: 10*time.Minute + 2500*time.Millisecond,
+		LearnedAt: time.Date(2026, 11, 10, 5, 41, 15, 0, time.UTC), LearnedFrom: 10})
+}
+
+// Cycles stored before Baselines were learned: the Program leaves Learning on the next tick.
+func TestFindNewCyclesLearnsStored(t *testing.T) {
+	s := openTestStore(t)
+	if _, err := s.Insert(numberedFrom([]mtconnect.Observation{program(0, "P1")}, 1), t0); err != nil {
+		t.Fatal(err)
+	}
+	var cycles []Cycle
+	for i := range 10 {
+		start := t0.Add(time.Duration(i) * time.Minute)
+		cycles = append(cycles, Cycle{Machine: "OKUMA", Program: "P1", Start: start, End: start.Add(time.Duration(50+i) * time.Second)})
+	}
+	if err := s.SaveCycles(nil, cycles, map[string]CycleProgress{"OKUMA": {After: 1}}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := findNewCycles(s, nil, 100); err != nil {
+		t.Fatal(err)
+	}
+	wantBaseline(t, s, Baseline{Machine: "OKUMA", Program: "P1", Time: 54500 * time.Millisecond,
+		LearnedAt: time.Date(2026, 11, 10, 4, 9, 59, 0, time.UTC), LearnedFrom: 10})
+}
+
+// The Cycle spanning a late Gap is deleted (ADR 0006), so it never counts towards the Baseline.
+func TestFindNewCyclesLearnsWithoutLateGapCycle(t *testing.T) {
+	s := openTestStore(t)
+	obs := []mtconnect.Observation{numbered(7, 1, program(-2*time.Minute, "P1")), numbered(7, 2, parts(-time.Minute, "0"))}
+	for i := range 9 { // 8 Cycles of 1m
+		obs = append(obs, numbered(7, uint64(3+i), parts(time.Duration(i)*time.Minute, strconv.Itoa(i+1))))
+	}
+	obs = append(obs, numbered(7, 901, parts(7*time.Hour, "50"))) // past the Gap: the Cycle spanning it is stored, for now
+	gap := mtconnect.Gap{InstanceID: 7, From: 12, ResumedAt: 900, Missed: 888, Reason: mtconnect.GapFellBehind}
+	housekeepEach(t, s,
+		insert(s, obs),
+		func() error {
+			if err := s.InsertGap(gap); err != nil {
+				return err
+			}
+			return insert(s, []mtconnect.Observation{numbered(7, 902, parts(7*time.Hour+time.Minute, "51"))})()
+		},
+		insert(s, []mtconnect.Observation{numbered(7, 903, parts(7*time.Hour+2*time.Minute, "52"))}))
+	wantBaseline(t, s, Baseline{Machine: "OKUMA", Program: "P1", Time: time.Minute,
+		LearnedAt: time.Date(2026, 11, 10, 11, 2, 0, 0, time.UTC), LearnedFrom: 10})
 }

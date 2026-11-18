@@ -3,6 +3,7 @@ package main
 import (
 	"encoding/json"
 	"fmt"
+	"strconv"
 	"testing"
 	"time"
 
@@ -302,18 +303,24 @@ func TestCycleRowsOnePerMachineAndProgram(t *testing.T) {
 	got := cycleRows([]Cycle{ // newest first, as the store gives them
 		cycle("OKUMA", "TRAN", 50, 19, false),
 		cycle("SIM-MILL", "P1", 40, 20, true),
-		cycle("OKUMA", "1E", 30, 655, false),
+		cycle("OKUMA", "1E", 35, 612, false),
+		cycle("OKUMA", "1E", 30, 690, false),
+		cycle("OKUMA", "1E", 20, 656, false), // the last it was learned from
 		cycle("OKUMA", "TRAN", 25, 18, true),
-	}, map[ProgramKey]int{{Machine: "OKUMA", Program: "TRAN"}: 1, {Machine: "OKUMA", Program: "1E"}: 14})
+	}, map[ProgramKey]int{{Machine: "OKUMA", Program: "TRAN"}: 1, {Machine: "OKUMA", Program: "1E"}: 14},
+		map[string]Learning{"OKUMA": {Baselines: map[string]Baseline{"1E": {Machine: "OKUMA", Program: "1E", Time: 588 * time.Second,
+			LearnedAt: time.Date(2026, 11, 10, 4, 20, 0, 0, time.UTC), LearnedFrom: 10}}}})
 
 	want := []CycleRow{
-		{Machine: "OKUMA", Program: "1E", Learning: 10, LearnFrom: 10, Recent: []RecentCycle{
-			{End: time.Date(2026, 11, 10, 4, 30, 0, 0, time.UTC), Seconds: 655}}},
+		{Machine: "OKUMA", Program: "1E", Learning: 10, LearnFrom: 10, Baseline: 588, Recent: []RecentCycle{
+			{End: time.Date(2026, 11, 10, 4, 35, 0, 0, time.UTC), Seconds: 612, Health: HealthNormal},
+			{End: time.Date(2026, 11, 10, 4, 30, 0, 0, time.UTC), Seconds: 690, Health: HealthSlow},
+			{End: time.Date(2026, 11, 10, 4, 20, 0, 0, time.UTC), Seconds: 656, Health: HealthLearning}}},
 		{Machine: "OKUMA", Program: "TRAN", Learning: 1, LearnFrom: 10, Recent: []RecentCycle{
-			{End: time.Date(2026, 11, 10, 4, 50, 0, 0, time.UTC), Seconds: 19},
-			{End: time.Date(2026, 11, 10, 4, 25, 0, 0, time.UTC), Seconds: 18, Interrupted: true}}},
+			{End: time.Date(2026, 11, 10, 4, 50, 0, 0, time.UTC), Seconds: 19, Health: HealthLearning},
+			{End: time.Date(2026, 11, 10, 4, 25, 0, 0, time.UTC), Seconds: 18, Health: HealthInterrupted}}},
 		{Machine: "SIM-MILL", Program: "P1", Learning: 0, LearnFrom: 10, Recent: []RecentCycle{
-			{End: time.Date(2026, 11, 10, 4, 40, 0, 0, time.UTC), Seconds: 20, Interrupted: true}}},
+			{End: time.Date(2026, 11, 10, 4, 40, 0, 0, time.UTC), Seconds: 20, Health: HealthInterrupted}}},
 	}
 	if fmt.Sprintf("%+v", got) != fmt.Sprintf("%+v", want) {
 		t.Errorf("rows = %+v\nwant %+v", got, want)
@@ -333,5 +340,135 @@ func TestCycleProgressJSON(t *testing.T) {
 	written, err := json.Marshal(p)
 	if err != nil || string(written) != stored {
 		t.Errorf("Marshal = %s, %v; want %s", written, err, stored)
+	}
+}
+
+// A 10m00s Baseline: ±15% is 8m30s to 11m30s.
+func TestCycleHealthEdges(t *testing.T) {
+	b := Baseline{Time: 10 * time.Minute, LearnedAt: t0}
+	cases := []struct {
+		took        time.Duration
+		interrupted bool
+		want        CycleHealth
+	}{
+		{10 * time.Minute, false, HealthNormal},
+		{11*time.Minute + 30*time.Second, false, HealthNormal},
+		{11*time.Minute + 30*time.Second + time.Millisecond, false, HealthSlow},
+		{8*time.Minute + 30*time.Second, false, HealthNormal},
+		{8*time.Minute + 30*time.Second - time.Millisecond, false, HealthFast},
+		{10 * time.Minute, true, HealthInterrupted},
+	}
+	for _, c := range cases {
+		end := t0.Add(time.Hour)
+		got := cycleHealth(Cycle{Start: end.Add(-c.took), End: end, Interrupted: c.interrupted}, &b)
+		if got != c.want {
+			t.Errorf("%s (interrupted %v): health = %s, want %s", c.took, c.interrupted, got, c.want)
+		}
+	}
+}
+
+func TestCycleHealthLearning(t *testing.T) {
+	b := Baseline{Time: 10 * time.Minute, LearnedAt: t0}
+	learnt := Cycle{Start: t0.Add(-20 * time.Minute), End: t0} // the last Cycle it was learned from
+	if got := cycleHealth(learnt, &b); got != HealthLearning {
+		t.Errorf("health of a Cycle learned from = %s, want Learning", got)
+	}
+	if got := cycleHealth(Cycle{Start: t0, End: t0.Add(20 * time.Minute)}, nil); got != HealthLearning {
+		t.Errorf("health with no Baseline = %s, want Learning", got)
+	}
+	if got := cycleHealth(Cycle{Start: t0, End: t0.Add(time.Minute), Interrupted: true}, nil); got != HealthInterrupted {
+		t.Errorf("health of an Interrupted Cycle while Learning = %s, want Interrupted", got)
+	}
+}
+
+// timed is a run of P1 Cycles taking secs each, back to back from t0; a negative
+// number is a Cycle of that many seconds with a stop during it, so Interrupted.
+func timed(secs ...int) []mtconnect.Observation {
+	obs := []mtconnect.Observation{program(0, "P1"), parts(0, "0"), run(0, "ACTIVE"), parts(0, "1")}
+	var end time.Duration
+	for i, s := range secs {
+		start := end
+		end += time.Duration(abs(s)) * time.Second
+		if s < 0 {
+			obs = append(obs, run(start+time.Second, "STOPPED"), run(start+2*time.Second, "ACTIVE"))
+		}
+		obs = append(obs, parts(end, strconv.Itoa(i+2)))
+	}
+	return obs
+}
+
+func abs(n int) int { return max(n, -n) }
+
+// healths writes each Cycle's health against the Baselines learned for its Program.
+func healths(cycles []Cycle, l Learning) string {
+	var s []string
+	for _, c := range cycles {
+		s = append(s, string(cycleHealth(c, l.baseline(c.Program))))
+	}
+	return fmt.Sprint(s)
+}
+
+func TestBaselineMedian(t *testing.T) {
+	obs := timed(600, 590, 610, -60, 620, 580, 605, 595, 900, 300, 615, // the 10th uninterrupted ends at 6075 s
+		700, 800, 800, 800, 800, 800) // a run of slow Cycles
+	cycles, p := findCycles(obs, nil, CycleProgress{}, false)
+
+	// sorted, the 10 are 300 580 590 595 600 605 610 615 620 900: the median is (600+605)/2
+	want := Baseline{Machine: "OKUMA", Program: "P1", Time: 10*time.Minute + 2500*time.Millisecond,
+		LearnedAt: time.Date(2026, 11, 10, 5, 41, 15, 0, time.UTC), LearnedFrom: 10}
+	if got := p.Learning.Baselines["P1"]; got != want {
+		t.Errorf("Baseline = %+v, want %+v", got, want)
+	}
+	wantHealth := "[Learning Learning Learning Interrupted Learning Learning Learning Learning Learning Learning Learning" +
+		" Slow Slow Slow Slow Slow Slow]"
+	if got := healths(cycles, p.Learning); got != wantHealth {
+		t.Errorf("health = %s, want %s", got, wantHealth)
+	}
+}
+
+// learnt is progress for a machine whose Program P1 has Baseline b.
+func learnt(b time.Duration) CycleProgress {
+	return CycleProgress{Program: "P1", Learning: Learning{Baselines: map[string]Baseline{"P1": {Program: "P1", Time: b}}}}
+}
+
+func TestCyclesFloorQuarter(t *testing.T) {
+	got, _ := findCycles([]mtconnect.Observation{
+		parts(-time.Minute, "0"),
+		parts(0, "1"),
+		parts(10*time.Minute, "2"),
+		parts(12*time.Minute+29*time.Second, "3"), // 2m29s after: under 25% of 10m
+		parts(12*time.Minute+30*time.Second, "4"), // 2m30s after: a Cycle
+	}, nil, learnt(10*time.Minute), false)
+	if want := "[P1 10m0s P1 2m30s]"; show(got) != want {
+		t.Errorf("cycles = %s, want %s", show(got), want)
+	}
+}
+
+func TestCyclesFloorMin(t *testing.T) {
+	got, _ := findCycles([]mtconnect.Observation{
+		parts(-time.Minute, "0"),
+		parts(0, "1"),
+		parts(16*time.Second, "2"),
+		parts(20500*time.Millisecond, "3"), // 4.5 s after: over 25% of 16 s, but under 5 s
+		parts(21*time.Second, "4"),
+	}, nil, learnt(16*time.Second), false)
+	if want := "[P1 16s P1 5s]"; show(got) != want {
+		t.Errorf("cycles = %s, want %s", show(got), want)
+	}
+}
+
+// A rebuild finds Cycles again with the Baseline already learned: those before it keep the 5 s floor they were found with.
+func TestCyclesFloorOnceLearned(t *testing.T) {
+	p := learnt(10 * time.Minute)
+	b := p.Learning.Baselines["P1"]
+	b.LearnedAt = t0.Add(time.Hour)
+	p.Learning.Baselines["P1"] = b
+	got, _ := findCycles([]mtconnect.Observation{
+		parts(-time.Minute, "0"),
+		parts(0, "1"),
+		parts(time.Minute, "2"), // under 25% of the Baseline, but before it was learned
+	}, nil, p, false)
+	if want := "[P1 1m0s]"; show(got) != want {
+		t.Errorf("cycles = %s, want %s", show(got), want)
 	}
 }

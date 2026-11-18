@@ -131,6 +131,25 @@ func findNewCycles(store *Store, continuous map[string]bool, limit int) error {
 		progress[m], saved[m] = p, p
 	}
 
+	learning, err := store.Learning()
+	if err != nil {
+		return err
+	}
+	learnt := map[string]Learning{} // each machine's Learning once worked through
+	for m := range machines {
+		l := learning[m].clone()
+		for _, g := range late {
+			if g.Machine == m {
+				l.forget(g.Parts) // its Cycle spanning the Gap is deleted below
+			}
+		}
+		l.learnAll() // Cycles stored before Baselines were learned
+		learnt[m] = l
+		p := progress[m]
+		p.Learning = l
+		progress[m] = p
+	}
+
 	// start from the machine furthest behind; one never worked on starts from the beginning
 	from := int64(math.MaxInt64)
 	for m := range machines {
@@ -174,11 +193,15 @@ func findNewCycles(store *Store, continuous map[string]bool, limit int) error {
 			found, p := findCycles(byMachine[m], gaps, progress[m], continuous[m])
 			p.After = end
 			cycles = append(cycles, found...)
-			saved[m] = p
+			saved[m], learnt[m] = p, p.Learning
 		}
 	}
-	if len(saved) == 0 {
+	var baselines []Baseline
+	for m, l := range learnt {
+		baselines = append(baselines, l.newSince(learning[m])...)
+	}
+	if len(saved) == 0 && len(baselines) == 0 {
 		return nil
 	}
-	return store.SaveCycles(late, cycles, saved)
+	return store.SaveCycles(late, cycles, saved, baselines)
 }

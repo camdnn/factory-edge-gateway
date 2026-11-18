@@ -10,9 +10,20 @@ import (
 	"github.com/camdnn/factory-edge-gateway/internal/mtconnect"
 )
 
-// minCycle is the shortest a Cycle can be: a part count increase sooner than
-// this after the previous genuine one is a counter glitch, not a part.
+// minCycle is the shortest a Cycle can ever be: a part count increase sooner
+// than this after the previous genuine one is a counter glitch, not a part.
 const minCycle = 5 * time.Second
+
+// floor is the shortest a Cycle of program ending at end can be: minCycle, or a
+// quarter of its Baseline once learned. Cycles found again by a rebuild from
+// before it was learned keep minCycle, so a rebuild finds the same Cycles.
+func (l Learning) floor(program string, end time.Time) time.Duration {
+	b, ok := l.Baselines[program]
+	if !ok || !end.After(b.LearnedAt) {
+		return minCycle
+	}
+	return max(minCycle, b.Time/4)
+}
 
 // cyclesToLearn is how many non-Interrupted Cycles a Program's Baseline is learned from.
 const cyclesToLearn = 10
@@ -41,10 +52,105 @@ type CycleProgress struct {
 	Stopped     bool            `json:"stopped,omitempty"`     // Run state is a stop now
 	Faults      map[string]bool `json:"faults,omitempty"`      // Condition data items at Fault now
 	EStop       bool            `json:"estop,omitempty"`       // emergency stop triggered now
+
+	Learning Learning `json:"-"` // read from the store's Cycles and Baselines, not saved with the progress
 }
 
 // halted reports whether the machine is stopped or faulted right now.
 func (p CycleProgress) halted() bool { return p.Stopped || len(p.Faults) > 0 || p.EStop }
+
+// Learning is what one machine's Baselines are learned from.
+type Learning struct {
+	Baselines map[string]Baseline // by Program
+	Cycles    map[string][]Cycle  // by Program without a Baseline: the non-Interrupted Cycles to learn it from so far, oldest first
+}
+
+// clone copies l, so the caller's stays as it was.
+func (l Learning) clone() Learning {
+	cycles := map[string][]Cycle{}
+	for program, cs := range l.Cycles {
+		cycles[program] = slices.Clone(cs)
+	}
+	return Learning{Baselines: maps.Clone(l.Baselines), Cycles: cycles}
+}
+
+// add counts c towards its Program's Baseline, if it is one to learn from, and
+// learns the Baseline once there are enough.
+func (l *Learning) add(c Cycle) {
+	if c.Interrupted {
+		return
+	}
+	if _, ok := l.Baselines[c.Program]; ok {
+		return
+	}
+	cycles := l.Cycles[c.Program]
+	if slices.ContainsFunc(cycles, func(s Cycle) bool { return s.End.Equal(c.End) }) {
+		return // found again, after its progress was cleared
+	}
+	if l.Cycles == nil {
+		l.Cycles = map[string][]Cycle{}
+	}
+	l.Cycles[c.Program] = append(cycles, c)
+	l.learn(c.Program)
+}
+
+// learnAll learns every Program that has enough Cycles to learn from.
+func (l *Learning) learnAll() {
+	for program := range l.Cycles {
+		l.learn(program)
+	}
+}
+
+// learn learns program's Baseline if it has enough Cycles to learn from: the median of the first cyclesToLearn.
+func (l *Learning) learn(program string) {
+	cycles := l.Cycles[program]
+	if len(cycles) < cyclesToLearn {
+		return
+	}
+	cycles = cycles[:cyclesToLearn]
+	times := make([]time.Duration, len(cycles))
+	for i, c := range cycles {
+		times[i] = c.End.Sub(c.Start)
+	}
+	slices.Sort(times)
+	last := cycles[len(cycles)-1]
+	b := Baseline{Machine: last.Machine, Program: program, Time: (times[cyclesToLearn/2-1] + times[cyclesToLearn/2]) / 2,
+		LearnedAt: last.End, LearnedFrom: cyclesToLearn}
+	if l.Baselines == nil {
+		l.Baselines = map[string]Baseline{}
+	}
+	l.Baselines[program] = b
+	delete(l.Cycles, program)
+}
+
+// forget drops the Cycle spanning a late Gap, as SaveCycles deletes it: it ends
+// at one of parts, the part count increases past the Gap, and starts before them.
+func (l *Learning) forget(parts []time.Time) {
+	for program, cycles := range l.Cycles {
+		l.Cycles[program] = slices.DeleteFunc(cycles, func(c Cycle) bool {
+			return slices.ContainsFunc(parts, c.End.Equal) && !slices.ContainsFunc(parts, c.Start.Equal)
+		})
+	}
+}
+
+// newSince is the Baselines learned since old.
+func (l Learning) newSince(old Learning) []Baseline {
+	var out []Baseline
+	for program, b := range l.Baselines {
+		if _, ok := old.Baselines[program]; !ok {
+			out = append(out, b)
+		}
+	}
+	return out
+}
+
+// baseline is program's Baseline, or nil while it is Learning.
+func (l Learning) baseline(program string) *Baseline {
+	if b, ok := l.Baselines[program]; ok {
+		return &b
+	}
+	return nil
+}
 
 // findCycles finds the Cycles in one machine's observations, in arrival order,
 // continuing from p. With continuous timing a part count reset doesn't start a
@@ -53,6 +159,7 @@ func (p CycleProgress) halted() bool { return p.Stopped || len(p.Faults) > 0 || 
 func findCycles(obs []mtconnect.Observation, gaps []mtconnect.Gap, p CycleProgress, continuous bool) ([]Cycle, CycleProgress) {
 	var cycles []Cycle
 	p.Faults = maps.Clone(p.Faults) // the caller's progress stays as it was
+	p.Learning = p.Learning.clone()
 	for _, o := range obs {
 		if slices.ContainsFunc(gaps, func(g mtconnect.Gap) bool { return between(g, p, o) }) {
 			p.Last = time.Time{}
@@ -89,11 +196,13 @@ func findCycles(obs []mtconnect.Observation, gaps []mtconnect.Gap, p CycleProgre
 			if !counted || n <= prev {
 				continue
 			}
-			if !p.Last.IsZero() && o.Timestamp.Sub(p.Last) < minCycle {
+			if !p.Last.IsZero() && o.Timestamp.Sub(p.Last) < p.Learning.floor(p.Program, o.Timestamp) {
 				continue
 			}
 			if !p.Last.IsZero() {
-				cycles = append(cycles, Cycle{Machine: o.Device, Program: p.Program, Start: p.Last, End: o.Timestamp, Interrupted: p.Interrupted})
+				c := Cycle{Machine: o.Device, Program: p.Program, Start: p.Last, End: o.Timestamp, Interrupted: p.Interrupted}
+				cycles = append(cycles, c)
+				p.Learning.add(c)
 			}
 			p.Last = o.Timestamp
 			p.Interrupted = p.halted() // a stop or Fault still on carries into the next Cycle
@@ -113,34 +222,80 @@ func between(g mtconnect.Gap, p CycleProgress, o mtconnect.Observation) bool {
 	return p.Before(g.Start()) && !o.Position().Before(g.Start())
 }
 
+// Baseline is a Program's normal Cycle time (see GLOSSARY.md). Once learned it is fixed.
+type Baseline struct {
+	Machine     string
+	Program     string
+	Time        time.Duration
+	LearnedAt   time.Time // the end of the last Cycle it was learned from, by the agent's clock
+	LearnedFrom int       // how many Cycles it was learned from
+}
+
+// CycleHealth is how well one Cycle went (see GLOSSARY.md).
+type CycleHealth string
+
+const (
+	HealthLearning    CycleHealth = "Learning"
+	HealthNormal      CycleHealth = "Normal"
+	HealthSlow        CycleHealth = "Slow"
+	HealthFast        CycleHealth = "Fast"
+	HealthInterrupted CycleHealth = "Interrupted"
+)
+
+// tolerance is how far, in percent, a Cycle may be from its Baseline and still be Normal.
+const tolerance = 15
+
+// cycleHealth judges c against its Program's Baseline b, nil while the Program is Learning.
+// The Cycles b was learned from are Learning too.
+func cycleHealth(c Cycle, b *Baseline) CycleHealth {
+	took := c.End.Sub(c.Start)
+	switch {
+	case c.Interrupted:
+		return HealthInterrupted
+	case b == nil || !c.End.After(b.LearnedAt):
+		return HealthLearning
+	case took*100 > b.Time*(100+tolerance):
+		return HealthSlow
+	case took*100 < b.Time*(100-tolerance):
+		return HealthFast
+	}
+	return HealthNormal
+}
+
 // CycleRow is one machine and Program in the board's Cycle list.
 type CycleRow struct {
 	Machine   string        `json:"machine"`
 	Program   string        `json:"program"`
-	Learning  int           `json:"learning"`   // non-Interrupted Cycles so far, up to learn_from
-	LearnFrom int           `json:"learn_from"` // how many the Baseline will be learned from
-	Recent    []RecentCycle `json:"recent"`     // newest first
+	Learning  int           `json:"learning"`           // non-Interrupted Cycles so far, up to learn_from
+	LearnFrom int           `json:"learn_from"`         // how many the Baseline will be learned from
+	Baseline  float64       `json:"baseline,omitempty"` // seconds; absent while Learning
+	Recent    []RecentCycle `json:"recent"`             // newest first
 }
 
 // RecentCycle is one Cycle as the board shows it.
 type RecentCycle struct {
-	End         time.Time `json:"end"`
-	Seconds     float64   `json:"seconds"`
-	Interrupted bool      `json:"interrupted"`
+	End     time.Time   `json:"end"`
+	Seconds float64     `json:"seconds"`
+	Health  CycleHealth `json:"health"`
 }
 
 // cycleRows groups recent Cycles (newest first) into one row per machine and
-// Program, sorted by name. uninterrupted is each one's count of non-Interrupted Cycles.
-func cycleRows(recent []Cycle, uninterrupted map[ProgramKey]int) []CycleRow {
+// Program, sorted by name, each judged against its Program's Baseline in learning.
+// uninterrupted is each one's count of non-Interrupted Cycles.
+func cycleRows(recent []Cycle, uninterrupted map[ProgramKey]int, learning map[string]Learning) []CycleRow {
 	byProgram := map[ProgramKey]*CycleRow{}
 	for _, c := range recent {
 		k := ProgramKey{Machine: c.Machine, Program: c.Program}
+		b := learning[c.Machine].baseline(c.Program)
 		r := byProgram[k]
 		if r == nil {
 			r = &CycleRow{Machine: c.Machine, Program: c.Program, Learning: min(uninterrupted[k], cyclesToLearn), LearnFrom: cyclesToLearn}
+			if b != nil {
+				r.Learning, r.Baseline = b.LearnedFrom, b.Time.Seconds()
+			}
 			byProgram[k] = r
 		}
-		r.Recent = append(r.Recent, RecentCycle{End: c.End, Seconds: c.End.Sub(c.Start).Seconds(), Interrupted: c.Interrupted})
+		r.Recent = append(r.Recent, RecentCycle{End: c.End, Seconds: c.End.Sub(c.Start).Seconds(), Health: cycleHealth(c, b)})
 	}
 	rows := make([]CycleRow, 0, len(byProgram))
 	for _, r := range byProgram {

@@ -66,6 +66,11 @@ func serve(addr string, store *Store, state *pipelineState) {
 			internalError(w, err)
 			return
 		}
+		learning, err := store.Learning()
+		if err != nil {
+			internalError(w, err)
+			return
+		}
 		stored, err := store.Count()
 		if err != nil {
 			internalError(w, err)
@@ -76,7 +81,7 @@ func serve(addr string, store *Store, state *pipelineState) {
 		writeJSON(w, map[string]any{
 			"pipeline": pipelineHealth(state.receivedAt(), state.lag.Load(), agentAvailability(latest), lastGap, state.kafkaErr.Load().(string), now),
 			"machines": machineStatuses(latest, lastChange, machineReceivedAt, now),
-			"cycles":   cycleRows(recentCycles, uninterrupted),
+			"cycles":   cycleRows(recentCycles, uninterrupted, learning),
 			"events":   events,
 			"stored":   stored,
 		})
