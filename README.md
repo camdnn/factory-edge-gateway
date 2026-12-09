@@ -84,7 +84,7 @@ Expect only the gaps from the first startup snapshot, which is a
 - [x] Edge agent producing to Kafka
 - [x] Store-and-forward: no events lost when the network drops
 - [x] Docker Compose deployment for the Pi
-- [ ] Running on a real Raspberry Pi over Tailscale
+- [x] Running on a real Raspberry Pi over Tailscale
 - [x] Continuous integration
 
 ## Running it

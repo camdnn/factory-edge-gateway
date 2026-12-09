@@ -75,20 +75,27 @@ Checked on 2026-12-08 with the stack down: `scripts/scenario` with no argument s
 
 ### Scenarios with the stack on the Pi
 
-> **Unverified:** nobody has run these steps on a real Pi 4 yet, nor `docker compose --profile sim up -d --build` there from the current compose file. Fix this doc if a case behaves differently.
-
 With `PI=<host>` (any `ssh` destination), `scripts/scenario` runs on the laptop: compose runs there with `DOCKER_HOST=ssh://$PI`, so it asks and builds on the Pi's Docker (the build context is the laptop's working tree), and the simulator is reached through an `ssh` tunnel from `$SIM` (default `127.0.0.1:8080`) to the Pi's `127.0.0.1:8080`, closed on exit. It only ever starts `sim` and `sim-edge` (`up -d --build --no-deps sim sim-edge`): compose fills in `PI_TAILSCALE_IP` and `PI_TAILNET_NAME` on the laptop, so recreating `kafka` from there would bind it to the Pi's 127.0.0.1 and cut the consumer off. The Learning check still reads the laptop's consumer at `$BOARD`.
 
-Start the stack on the Pi as the README says (with `--profile sim` to add the simulator, or leave it to the script), and run the consumer on the laptop against the Pi's Kafka.
+Start the stack on the Pi. The Pi needs no checkout: from the laptop, with the Pi's Tailscale values filled in here,
+
+```sh
+DOCKER_HOST=ssh://<host> PI_TAILNET_NAME=<pi-name>.<tailnet>.ts.net PI_TAILSCALE_IP=$(ssh <host> tailscale ip -4) \
+  docker compose -f deploy/pi/docker-compose.yml --profile sim up -d --build
+```
+
+`ssh <host> docker ps` should show 4 containers, `pi-kafka-1` on `<tailscale-ip>:9092` and `pi-sim-1` on `127.0.0.1:8080`. Then run the consumer on the laptop with `-brokers <pi-name>.<tailnet>.ts.net:9092`, and stop any `sim` on the laptop: it holds the laptop's 8080.
 
 | Case | Setup | Expect |
 | --- | --- | --- |
 | Switch | `PI=<host> scripts/scenario tool-wear` with `SIM-MILL` still Learning | `SIM-MILL: tool-wear. ...` and the Learning warning; `docker ps` on the laptop shows nothing new |
-| Starts only the simulator | On the Pi, `docker compose --profile sim rm -sf sim sim-edge`, then `PI=<host> scripts/scenario alarm` | `starting the sim profile...`, then the switch. On the Pi, `docker ps` shows `pi-kafka-1` and `pi-edge-1` with their old uptimes and Kafka still on the Tailscale IP |
-| No Kafka on the Pi | On the Pi, `docker compose stop kafka`, then `PI=<host> scripts/scenario alarm` | `Kafka isn't running on <host> ...`, exit 1, nothing started. Start Kafka again with the README's Pi command |
+| Starts only the simulator | `ssh <host> docker rm -f pi-sim-1 pi-sim-edge-1`, then `PI=<host> scripts/scenario alarm` | `starting the sim profile...`, then the switch. On the Pi, `docker ps` shows `pi-kafka-1` and `pi-edge-1` with their old uptimes and Kafka still on the Tailscale IP |
+| No Kafka on the Pi | `ssh <host> docker stop pi-kafka-1`, then `PI=<host> scripts/scenario alarm` | `Kafka isn't running on <host> ...`, exit 1, nothing started. `ssh <host> docker start pi-kafka-1` afterwards |
 | Report | `PI=<host> scripts/scenario` | `SIM-MILL: <scenario>`, nothing started |
-| Port taken | Something listening on the laptop's 8080 (`python3 -m http.server 8080`), then `PI=<host> scripts/scenario` | `couldn't open an ssh tunnel ... try SIM=127.0.0.1:18080`, exit 1; with that `SIM` it works |
+| Port taken | Something listening on the laptop's 127.0.0.1:8080 (`python3 -m http.server 8080 --bind 127.0.0.1`; on macOS a server on all addresses doesn't block the tunnel), then `PI=<host> scripts/scenario` | `couldn't open an ssh tunnel ... try SIM=127.0.0.1:18080`, exit 1; with that `SIM` it works |
 | Tunnel closed, port private | After any case, `pgrep -fl 'ssh -fN'` on the laptop; from the laptop, `curl -m 3 <pi-tailscale-ip>:8080/current` | No tunnel left; the curl can't connect |
+
+Checked on 2026-12-09 on a Raspberry Pi 4 (64-bit Raspberry Pi OS) over Tailscale, with the consumer on a Mac: every case above. The first `--profile sim up -d --build` on the Pi brought up all 4 containers with Kafka on the Tailscale IP. Starting `sim` and `sim-edge` again left `pi-kafka-1` and `pi-edge-1` at their 23-minute uptimes; a rebuild on the Pi's CPU took about 3 minutes. The first switch printed no Learning warning because the consumer's database already had `SIM-MILL` Baselines from local runs; after `scripts/baseline-reset SIM-MILL BRACKET` it warned `BRACKET (0/10)`. With `PI` unset in one terminal, the script started the whole stack on the laptop instead, as it should: check `echo $PI` first.
 
 ## Cycles
 
