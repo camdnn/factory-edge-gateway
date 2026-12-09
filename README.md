@@ -117,7 +117,14 @@ With the simulator and its own edge (the `sim` profile; plain `up` leaves them o
 docker compose -f deploy/pi/docker-compose.yml --profile sim up -d --build
 ```
 
-Its port is published on 127.0.0.1 only. The simulator on its own:
+Its port is published on 127.0.0.1 only. To make `SIM-MILL` act out trouble
+and watch the board react (it starts the `sim` profile if it isn't running):
+
+```sh
+scripts/scenario tool-wear   # or normal, feed-interruption, alarm; no argument reports the current one
+```
+
+The simulator on its own:
 
 ```sh
 go run ./cmd/simulation/

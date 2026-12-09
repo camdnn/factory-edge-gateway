@@ -163,3 +163,42 @@ func TestNormalProductionSteady(t *testing.T) {
 		t.Fatalf("only %d parts in 8 hours", parts)
 	}
 }
+
+// scenario sends one request to a's /scenario and returns the status and body.
+func scenario(t *testing.T, a http.Handler, method, query, origin string) (int, string) {
+	t.Helper()
+	r := httptest.NewRequest(method, "/scenario"+query, nil)
+	if origin != "" {
+		r.Header.Set("Origin", origin)
+	}
+	w := httptest.NewRecorder()
+	a.ServeHTTP(w, r)
+	return w.Code, w.Body.String()
+}
+
+func TestScenarioEndpoint(t *testing.T) {
+	a := NewAgent(start, 1)
+	if code, body := scenario(t, a, "GET", "", ""); code != 200 || body != "normal\n" {
+		t.Fatalf("GET = %d %q, want 200 normal", code, body)
+	}
+	if code, body := scenario(t, a, "POST", "?name=tool-wear", ""); code != 200 || body != "tool-wear\n" {
+		t.Fatalf("POST tool-wear = %d %q, want 200 tool-wear", code, body)
+	}
+	if code, body := scenario(t, a, "GET", "", ""); code != 200 || body != "tool-wear\n" {
+		t.Fatalf("GET after switching = %d %q, want 200 tool-wear", code, body)
+	}
+	if code, body := scenario(t, a, "POST", "?name=meltdown", ""); code != 400 ||
+		body != "unknown Scenario \"meltdown\": want one of normal, tool-wear, feed-interruption, alarm\n" {
+		t.Fatalf("POST meltdown = %d %q, want 400 naming the Scenarios", code, body)
+	}
+	// a browser sends Origin with every POST, so no web page open on the laptop can command the machine
+	if code, _ := scenario(t, a, "POST", "?name=alarm", "http://evil.example"); code != 403 {
+		t.Fatalf("POST from a web page = %d, want 403", code)
+	}
+	if code, _ := scenario(t, a, "DELETE", "", ""); code != 405 {
+		t.Fatalf("DELETE = %d, want 405", code)
+	}
+	if s := a.Scenario(); s != ToolWear {
+		t.Fatalf("Scenario %q after refused requests, want still tool-wear", s)
+	}
+}

@@ -1,0 +1,71 @@
+#!/usr/bin/env bash
+# Makes SIM-MILL act out a Scenario (see GLOSSARY.md), so you can watch the board react through the pipeline:
+#   scripts/scenario                                            the current Scenario; never starts anything
+#   scripts/scenario normal|tool-wear|feed-interruption|alarm   switches to it, first starting the sim profile if it isn't running
+# It asks the simulator at $SIM (default 127.0.0.1:8080), and reads whether SIM-MILL is still Learning from
+# the consumer at $BOARD (default 127.0.0.1:8090, the consumer's -addr).
+# Exit codes: 0 done, 1 no simulator answering or it refused, 2 usage.
+set -euo pipefail
+
+sim=${SIM:-127.0.0.1:8080}
+board=${BOARD:-127.0.0.1:8090}
+compose=(docker compose -f "$(dirname "$0")/../deploy/pi/docker-compose.yml" --profile sim)
+
+usage() {
+	echo "usage: scripts/scenario [normal|tool-wear|feed-interruption|alarm]" >&2
+	exit 2
+}
+
+if [[ $# -eq 0 ]]; then
+	if ! current=$(curl -fsS "http://$sim/scenario" 2>/dev/null); then
+		echo "no simulator answering at $sim (scripts/scenario <name> starts the sim profile)" >&2
+		exit 1
+	fi
+	echo "SIM-MILL: $current"
+	exit 0
+fi
+[[ $# -eq 1 ]] || usage
+case "$1" in
+	normal) watch="Cycles go back to their normal times from the next part. It stands for a tool change, so no Baseline is reset." ;;
+	tool-wear) watch="Each Cycle runs 4% longer than the one before, up to +40%: watch them turn Slow and the Program turn Drifting. scripts/scenario normal changes the tool." ;;
+	feed-interruption) watch="The next Cycle takes twice as long and reads Slow, then it goes back to normal by itself." ;;
+	alarm) watch="During the next Cycle the Machine status shows Alarm for 30 s, then that Cycle reads Interrupted, then it goes back to normal by itself." ;;
+	*) usage ;;
+esac
+
+running=$("${compose[@]}" ps --status running --services 2>/dev/null || true)
+if ! grep -qx sim <<<"$running" || ! grep -qx sim-edge <<<"$running"; then
+	echo "starting the sim profile..." >&2
+	"${compose[@]}" up -d --build >&2
+fi
+# a simulator just started takes a moment to answer
+for ((i = 0; i < ${SIM_WAIT:-60}; i++)); do
+	curl -fsS -o /dev/null "http://$sim/scenario" 2>/dev/null && break
+	sleep 1
+done
+
+body=$(mktemp)
+trap 'rm -f "$body"' EXIT
+if ! code=$(curl -sS -o "$body" -w '%{http_code}' -X POST -G "http://$sim/scenario" --data-urlencode "name=$1" 2>/dev/null); then
+	echo "not switched: no simulator answering at $sim" >&2
+	exit 1
+fi
+if [[ $code != 200 ]]; then
+	echo "not switched ($code): $(cat "$body")" >&2
+	exit 1
+fi
+echo "SIM-MILL: $1. $watch"
+
+[[ $1 == normal ]] && exit 0 # Normal is no trouble, so Learning hides nothing
+if ! cycles=$(curl -fsS "http://$board/api/board" 2>/dev/null); then
+	echo "couldn't check whether SIM-MILL is still Learning: no consumer answering at $board" >&2
+	exit 0
+fi
+# SIM-MILL's Programs, as internal/sim runs them: one with no Cycles yet has no row on the board
+learning=$(jq -r --arg programs "BRACKET HOUSING" '[.cycles[] | select(.machine == "SIM-MILL")] as $rows |
+	[$programs | split(" ")[] as $p | ($rows | map(select(.program == $p))[0]) as $r |
+	if $r == null then "\($p) (no Cycles yet)" elif $r.baseline == null then "\($p) (\($r.learning)/\($r.learn_from))" else empty end] |
+	join(", ")' <<<"$cycles")
+if [[ -n $learning ]]; then
+	echo "warning: SIM-MILL is still Learning $learning: its Cycles read Learning, not Slow or Normal, until it has a Baseline" >&2
+fi

@@ -7,7 +7,9 @@ import (
 	"fmt"
 	"log"
 	"net/http"
+	"slices"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 )
@@ -43,7 +45,8 @@ var dataItems = []dataItem{
 	itemCondition: {id: "system", component: "controller", category: "Condition", element: "SYSTEM"},
 }
 
-// record is one observation in the agent's buffer. A Condition's value is its level, e.g. Fault.
+// record is one observation in the agent's buffer. A Condition's value is its level
+// and any message, as an Observation's is, e.g. "Fault: Spindle overload".
 type record struct {
 	seq   uint64
 	item  int
@@ -81,6 +84,20 @@ func (a *Agent) Step(dt time.Duration) {
 	a.mill.runUntil(a.now)
 }
 
+// SetScenario switches SIM-MILL to s from its next part on.
+func (a *Agent) SetScenario(s Scenario) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.mill.switchTo(s)
+}
+
+// Scenario is the Scenario SIM-MILL is acting out.
+func (a *Agent) Scenario() Scenario {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.mill.scenario
+}
+
 // publish adds an observation to the buffer, unless the data item already has that value.
 func (a *Agent) publish(item int, value string, at time.Time) {
 	if l := a.latest[item]; l.seq != 0 && l.value == value {
@@ -96,6 +113,10 @@ func (a *Agent) publish(item int, value string, at time.Time) {
 }
 
 func (a *Agent) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if r.URL.Path == "/scenario" {
+		a.serveScenario(w, r)
+		return
+	}
 	status, doc := a.answer(r)
 	if doc == nil {
 		http.NotFound(w, r)
@@ -103,6 +124,35 @@ func (a *Agent) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	// written without the lock, so a slow client can't stall the clock or other clients
 	writeXML(w, status, doc)
+}
+
+// scenarioNames lists every Scenario for an error message: "normal, tool-wear, ...".
+var scenarioNames = strings.Trim(strings.ReplaceAll(fmt.Sprint(Scenarios), " ", ", "), "[]")
+
+// serveScenario reads the Scenario (GET) or switches it (POST ?name=), on the
+// simulator itself and never from the board (ADR 0003).
+func (a *Agent) serveScenario(w http.ResponseWriter, r *http.Request) {
+	switch {
+	case r.Method == http.MethodGet:
+	case r.Method != http.MethodPost:
+		w.Header().Set("Allow", "GET, POST")
+		http.Error(w, "GET reads the Scenario, POST ?name= switches it", http.StatusMethodNotAllowed)
+		return
+	case r.Header.Get("Origin") != "":
+		// a browser sends Origin with every POST, so no web page open on the laptop can command the machine
+		http.Error(w, "Scenarios are switched with scripts/scenario, not from a web page", http.StatusForbidden)
+		return
+	default:
+		s := Scenario(r.URL.Query().Get("name"))
+		if !slices.Contains(Scenarios, s) {
+			http.Error(w, fmt.Sprintf("unknown Scenario %q: want one of %s", s, scenarioNames), http.StatusBadRequest)
+			return
+		}
+		a.SetScenario(s)
+		log.Printf("simulator: Scenario %s from the next part", s)
+	}
+	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+	fmt.Fprintln(w, a.Scenario())
 }
 
 // answer is the HTTP status and MTConnect document for r, or nil for a path an agent doesn't serve.
@@ -166,7 +216,8 @@ func (a *Agent) document(recs []record, first, next uint64) streams {
 			list = &c.Events
 		case "Condition":
 			list = &c.Condition
-			e.XMLName.Local, e.Type, e.Value = r.value, d.element, "" // a Condition is named by its level
+			level, msg, _ := strings.Cut(r.value, ": ")
+			e.XMLName.Local, e.Type, e.Value = level, d.element, msg // a Condition is named by its level, its message is its text
 		}
 		if *list == nil {
 			*list = &elements{}

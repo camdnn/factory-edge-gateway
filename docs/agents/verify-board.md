@@ -59,6 +59,20 @@ Every `docker compose` command that touches `sim` or `sim-edge` needs `--profile
 
 Checked on 2026-12-08 against a fresh consumer database: every case above. `SIM-MILL` showed OK beside `OKUMA` and `Mazak`, and its first two BRACKET Cycles took 19 to 20 s.
 
+### Scenarios
+
+`scripts/scenario <normal|tool-wear|feed-interruption|alarm>` switches `SIM-MILL`'s Scenario through the simulator's `/scenario` endpoint (`curl -s localhost:8080/scenario` reads it), starting the `sim` profile first if `sim` or `sim-edge` isn't running, and prints what to watch for. A switch takes effect from the next part, and Feed interruption and Alarm skip a batch's first part, which has no Cycle. With no argument it only reports the current Scenario. `cmd/consumer/scenario_test.go` runs each Scenario through the real MTConnect client and Cycle finding; these steps check the board.
+
+Run the consumer as the README does and start with the warm-up:
+
+1. `scripts/scenario normal`, then wait about 15 minutes, until both `SIM-MILL` rows in the Cycle monitor have a Baseline (BRACKET about 20 s, HOUSING about 45 s). Picking a fault Scenario sooner prints `warning: SIM-MILL is still Learning ...`, and the board shows the trouble as Learning Cycles instead of Slow ones.
+2. `scripts/scenario feed-interruption`: one BRACKET or HOUSING Cycle at about twice its Baseline, Slow (yellow), then Normal again. No Drifting badge. `scripts/scenario` reports `normal` again once that part is done.
+3. `scripts/scenario alarm`: within a part, `SIM-MILL`'s machine row turns Alarm (Spindle overload) for 30 s with Run state STOPPED and spindle 0, then OK; that Cycle reads Interrupted (red), at about its Baseline plus 30 s. Then `normal` again.
+4. `scripts/scenario tool-wear`: each Cycle about 4% longer than the one before, Slow from about the 4th, the Program Drifting from about the 6th, then every Cycle of both Programs holding at about +40%, Slow.
+5. `scripts/scenario normal` (a tool change): Cycles back to Normal from the next part, the Baselines unchanged. Drifting clears once the median of the last 5 Cycles is back within 10%.
+
+Checked on 2026-12-08 with the stack down: `scripts/scenario` with no argument said no simulator was answering and started nothing; `scripts/scenario alarm` started the `sim` profile and switched. Step 3 on the board: Alarm (Spindle overload) for about 30 s, a 49 s Interrupted BRACKET Cycle among 20 s Normal ones, then `normal` again. Steps 2, 4 and 5 on the board have not been run yet; `cmd/consumer/scenario_test.go` covers them.
+
 ## Cycles
 
 Unit tests cover the Cycle rules (`cmd/consumer/cycles_test.go`) and housekeeping working through stored observations (`cmd/consumer/store_test.go`). These steps check the real feed, a restart and a rebuild. Run the consumer as the README does, with `-continuous-cycle-timing=OKUMA`, and read Cycles from the board or the database:
