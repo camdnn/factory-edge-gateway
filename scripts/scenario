@@ -65,11 +65,12 @@ if [[ -n $pi ]] && ! grep -qx kafka <<<"$running"; then
 	exit 1
 fi
 if ! grep -qx sim <<<"$running" || ! grep -qx sim-edge <<<"$running"; then
-	echo "starting the sim profile..." >&2
 	if [[ -n $pi ]]; then
+		echo "starting sim and sim-edge on $pi..." >&2
 		# never kafka or edge: compose fills in PI_TAILSCALE_IP here on the laptop, so kafka would lose its Tailscale address
 		"${compose[@]}" up -d --build --no-deps sim sim-edge >&2
 	else
+		echo "starting the sim profile on this machine (PI isn't set)..." >&2
 		"${compose[@]}" up -d --build >&2
 	fi
 fi

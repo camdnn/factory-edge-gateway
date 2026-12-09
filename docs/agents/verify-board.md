@@ -89,7 +89,7 @@ DOCKER_HOST=ssh://<host> PI_TAILNET_NAME=<pi-name>.<tailnet>.ts.net PI_TAILSCALE
 | Case | Setup | Expect |
 | --- | --- | --- |
 | Switch | `PI=<host> scripts/scenario tool-wear` with `SIM-MILL` still Learning | `SIM-MILL: tool-wear. ...` and the Learning warning; `docker ps` on the laptop shows nothing new |
-| Starts only the simulator | `ssh <host> docker rm -f pi-sim-1 pi-sim-edge-1`, then `PI=<host> scripts/scenario alarm` | `starting the sim profile...`, then the switch. On the Pi, `docker ps` shows `pi-kafka-1` and `pi-edge-1` with their old uptimes and Kafka still on the Tailscale IP |
+| Starts only the simulator | `ssh <host> docker rm -f pi-sim-1 pi-sim-edge-1`, then `PI=<host> scripts/scenario alarm` | `starting sim and sim-edge on <host>...`, then the switch. On the Pi, `docker ps` shows `pi-kafka-1` and `pi-edge-1` with their old uptimes and Kafka still on the Tailscale IP |
 | No Kafka on the Pi | `ssh <host> docker stop pi-kafka-1`, then `PI=<host> scripts/scenario alarm` | `Kafka isn't running on <host> ...`, exit 1, nothing started. `ssh <host> docker start pi-kafka-1` afterwards |
 | Report | `PI=<host> scripts/scenario` | `SIM-MILL: <scenario>`, nothing started |
 | Port taken | Something listening on the laptop's 127.0.0.1:8080 (`python3 -m http.server 8080 --bind 127.0.0.1`; on macOS a server on all addresses doesn't block the tunnel), then `PI=<host> scripts/scenario` | `couldn't open an ssh tunnel ... try SIM=127.0.0.1:18080`, exit 1; with that `SIM` it works |

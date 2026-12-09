@@ -1,3 +1,5 @@
 .git
 *.db*
 edge-cursor.json*
+.claude
+learn

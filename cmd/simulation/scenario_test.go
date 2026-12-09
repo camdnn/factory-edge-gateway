@@ -155,6 +155,9 @@ func TestScriptStartsTheSimProfile(t *testing.T) {
 	if len(ran) != 2 || !strings.HasSuffix(ran[1], "--profile_sim_up_-d_--build") {
 		t.Fatalf("docker %q, want ps then up with the sim profile", ran)
 	}
+	if !strings.Contains(out, "starting the sim profile on this machine (PI isn't set)...") {
+		t.Fatalf("output %q, want it to say it starts the sim profile on this machine", out)
+	}
 	if !strings.Contains(out, "couldn't check whether SIM-MILL is still Learning: no consumer answering at") {
 		t.Fatalf("output %q, want it to say it couldn't check Learning", out)
 	}
@@ -175,6 +178,9 @@ func TestScriptSwitchesOnThePi(t *testing.T) {
 	code, out, ran := script{agent: a, board: serveBoard(t, learningBoard), running: "kafka\nedge\n", pi: "me@pi"}.run(t, "tool-wear")
 	if code != 0 || a.Scenario() != sim.ToolWear || !strings.Contains(out, "warning: SIM-MILL is still Learning BRACKET (4/10)") {
 		t.Fatalf("exit %d, Scenario %q, output %q; want 0, tool-wear and a Learning warning", code, a.Scenario(), out)
+	}
+	if !strings.Contains(out, "starting sim and sim-edge on me@pi...") {
+		t.Fatalf("output %q, want it to say it starts sim and sim-edge on the Pi", out)
 	}
 	if len(ran) != 4 ||
 		!strings.HasPrefix(ran[0], "docker_host=ssh://me@pi_compose_") || !strings.HasSuffix(ran[0], "_ps_--status_running_--services") ||
