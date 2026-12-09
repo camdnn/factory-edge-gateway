@@ -124,6 +124,17 @@ and watch the board react (it starts the `sim` profile if it isn't running):
 scripts/scenario tool-wear   # or normal, feed-interruption, alarm; no argument reports the current one
 ```
 
+With the stack on the Pi, run it on the laptop and name the Pi's `ssh`
+destination. It asks the Pi's Docker over `ssh` (the Pi needs only Docker, with
+the `ssh` user in the `docker` group), starts only `sim` and `sim-edge` there,
+and reaches the simulator through an `ssh` tunnel it closes when it's done:
+
+```sh
+PI=<pi-name>.<tailnet>.ts.net scripts/scenario tool-wear   # SIM=127.0.0.1:18080 if the laptop's 8080 is taken
+```
+
+Start the stack on the Pi first, as above: the script won't start Kafka there.
+
 The simulator on its own:
 
 ```sh

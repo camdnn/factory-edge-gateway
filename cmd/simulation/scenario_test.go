@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -22,20 +23,32 @@ const learningBoard = `{"cycles":[
 
 // script is one run of scripts/scenario against a.
 type script struct {
-	agent   *sim.Agent
-	board   string // the board API's address; "" for no consumer answering
-	running string // the services docker compose reports running, one per line
+	agent    *sim.Agent
+	board    string // the board API's address; "" for no consumer answering
+	running  string // the services docker compose reports running, one per line
+	pi       string // the stack's ssh host, as PI; "" for the stack on this machine
+	noTunnel bool   // the tunnel can't open
 }
 
-// run runs scripts/scenario with args, a fake docker on PATH, and returns its
-// exit code, its output and the docker commands it ran.
+// run runs scripts/scenario with args, a fake docker and a fake ssh on PATH, and
+// returns its exit code, its output and the docker and ssh commands it ran, in order.
+// The fake ssh opens no tunnel: SIM points at the fake simulator itself.
 func (s script) run(t *testing.T, args ...string) (int, string, []string) {
 	t.Helper()
 	dir := t.TempDir()
-	log := filepath.Join(dir, "docker.log")
-	fake := "#!/bin/sh\necho \"$*\" >> \"$DOCKER_LOG\"\ncase \"$*\" in *' ps '*) printf '%s' \"$RUNNING\" ;; esac\n"
-	if err := os.WriteFile(filepath.Join(dir, "docker"), []byte(fake), 0o755); err != nil {
-		t.Fatal(err)
+	log := filepath.Join(dir, "commands.log")
+	fakes := map[string]string{
+		"docker": "#!/bin/sh\necho \"docker host=$DOCKER_HOST $*\" >> \"$CMD_LOG\"\ncase \"$*\" in *' ps '*) printf '%s' \"$RUNNING\" ;; esac\n",
+		"ssh":    "#!/bin/sh\necho \"ssh $*\" >> \"$CMD_LOG\"\ncase \"$*\" in *' -L '*) exit \"$SSH_EXIT\" ;; esac\n",
+	}
+	for name, fake := range fakes {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(fake), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	sshExit := "0"
+	if s.noTunnel {
+		sshExit = "255"
 	}
 	simAddr := closedAddr(t)
 	if s.agent != nil {
@@ -49,8 +62,8 @@ func (s script) run(t *testing.T, args ...string) (int, string, []string) {
 	}
 
 	cmd := exec.Command("../../scripts/scenario", args...)
-	cmd.Env = append(os.Environ(), "PATH="+dir+":"+os.Getenv("PATH"), "DOCKER_LOG="+log, "RUNNING="+s.running,
-		"SIM="+simAddr, "BOARD="+board, "SIM_WAIT=1")
+	cmd.Env = append(os.Environ(), "PATH="+dir+":"+os.Getenv("PATH"), "CMD_LOG="+log, "RUNNING="+s.running,
+		"SIM="+simAddr, "BOARD="+board, "SIM_WAIT=1", "PI="+s.pi, "SSH_EXIT="+sshExit)
 	out, err := cmd.CombinedOutput()
 	code := 0
 	if e, ok := err.(*exec.ExitError); ok {
@@ -151,5 +164,65 @@ func TestScriptUsage(t *testing.T) {
 	code, out, ran := script{agent: sim.NewAgent(simStart, 1)}.run(t, "meltdown")
 	if code != 2 || !strings.HasPrefix(out, "usage: scripts/scenario") || len(ran) != 0 {
 		t.Fatalf("exit %d, output %q, docker %q; want 2, usage and no docker", code, out, ran)
+	}
+}
+
+// tunnel matches an ssh command forwarding a laptop address to the simulator's port on the Pi's 127.0.0.1.
+var forward = regexp.MustCompile(`_-L_127\.0\.0\.1:\d+:127\.0\.0\.1:8080_`)
+
+func TestScriptSwitchesOnThePi(t *testing.T) {
+	a := sim.NewAgent(simStart, 1)
+	code, out, ran := script{agent: a, board: serveBoard(t, learningBoard), running: "kafka\nedge\n", pi: "me@pi"}.run(t, "tool-wear")
+	if code != 0 || a.Scenario() != sim.ToolWear || !strings.Contains(out, "warning: SIM-MILL is still Learning BRACKET (4/10)") {
+		t.Fatalf("exit %d, Scenario %q, output %q; want 0, tool-wear and a Learning warning", code, a.Scenario(), out)
+	}
+	if len(ran) != 4 ||
+		!strings.HasPrefix(ran[0], "docker_host=ssh://me@pi_compose_") || !strings.HasSuffix(ran[0], "_ps_--status_running_--services") ||
+		!strings.HasPrefix(ran[1], "docker_host=ssh://me@pi_compose_") || !strings.HasSuffix(ran[1], "_up_-d_--build_--no-deps_sim_sim-edge") ||
+		!strings.HasPrefix(ran[2], "ssh_-fN_") || !forward.MatchString(ran[2]) || !strings.HasSuffix(ran[2], "_me@pi") ||
+		!strings.Contains(ran[3], "_-O_exit_") || !strings.HasSuffix(ran[3], "_me@pi") {
+		t.Fatalf("commands %q; want ps and up of sim and sim-edge only on the Pi's Docker, then the tunnel opened and closed", ran)
+	}
+}
+
+func TestScriptNeedsKafkaOnThePi(t *testing.T) {
+	a := sim.NewAgent(simStart, 1)
+	code, out, ran := script{agent: a, running: "sim\nsim-edge\n", pi: "pi"}.run(t, "alarm")
+	if code != 1 || a.Scenario() != sim.Normal || !strings.Contains(out, "Kafka isn't running on pi") {
+		t.Fatalf("exit %d, Scenario %q, output %q; want 1, still normal and Kafka not running", code, a.Scenario(), out)
+	}
+	if len(ran) != 1 || !strings.HasSuffix(ran[0], "_ps_--status_running_--services") {
+		t.Fatalf("commands %q, want ps only", ran)
+	}
+}
+
+func TestScriptReportsFromThePi(t *testing.T) {
+	a := sim.NewAgent(simStart, 1)
+	a.SetScenario(sim.Alarm)
+	code, out, ran := script{agent: a, pi: "pi"}.run(t)
+	if code != 0 || out != "SIM-MILL: alarm\n" {
+		t.Fatalf("exit %d, output %q; want 0 and the Scenario", code, out)
+	}
+	if len(ran) != 2 || !forward.MatchString(ran[0]) || !strings.Contains(ran[1], "_-O_exit_") {
+		t.Fatalf("commands %q, want the tunnel opened and closed and no docker", ran)
+	}
+
+	// no simulator answering through the tunnel: it fails, and still closes the tunnel
+	code, _, ran = script{pi: "pi"}.run(t)
+	if code != 1 || len(ran) != 2 || !strings.Contains(ran[1], "_-O_exit_") {
+		t.Fatalf("exit %d, commands %q; want 1 and the tunnel opened and closed", code, ran)
+	}
+}
+
+func TestScriptTunnelFails(t *testing.T) {
+	a := sim.NewAgent(simStart, 1)
+	code, out, ran := script{agent: a, running: "kafka\nedge\nsim\nsim-edge\n", pi: "pi", noTunnel: true}.run(t, "alarm")
+	if code != 1 || a.Scenario() != sim.Normal || !strings.Contains(out, "try SIM=127.0.0.1:18080") {
+		t.Fatalf("exit %d, Scenario %q, output %q; want 1, still normal and another SIM suggested", code, a.Scenario(), out)
+	}
+	for _, c := range ran {
+		if strings.Contains(c, "_up_") || strings.Contains(c, "_-O_exit_") {
+			t.Fatalf("commands %q, want nothing started and no tunnel to close", ran)
+		}
 	}
 }

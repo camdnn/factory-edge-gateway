@@ -73,6 +73,23 @@ Run the consumer as the README does and start with the warm-up:
 
 Checked on 2026-12-08 with the stack down: `scripts/scenario` with no argument said no simulator was answering and started nothing; `scripts/scenario alarm` started the `sim` profile and switched. Step 3 on the board: Alarm (Spindle overload) for about 30 s, a 49 s Interrupted BRACKET Cycle among 20 s Normal ones, then `normal` again. Steps 2, 4 and 5 were checked later the same day through `/api/board`, with Baselines BRACKET 20.0 s and HOUSING 44.5 s. Step 2: one 40 s BRACKET Cycle read Slow, then Normal again, and Drifting never came on. Step 4: BRACKET's Cycles ran 20.2, 21.0, 21.8, 21.8, 22.6 and 23 s, and the 5th was the first Slow one (jitter can push the first Slow Cycle a part later). The batch then moved to HOUSING, which was Drifting by its 5th worn Cycle (55 to 62 s) and stayed Drifting at about +40% (62 to 64 s). BRACKET was Drifting at its first Cycle of the next batch (27 s). Step 5: BRACKET's Drifting cleared after 3 Normal Cycles and HOUSING's after 3 of its next batch, and the Baselines did not change.
 
+### Scenarios with the stack on the Pi
+
+> **Unverified:** nobody has run these steps on a real Pi 4 yet, nor `docker compose --profile sim up -d --build` there from the current compose file. Fix this doc if a case behaves differently.
+
+With `PI=<host>` (any `ssh` destination), `scripts/scenario` runs on the laptop: compose runs there with `DOCKER_HOST=ssh://$PI`, so it asks and builds on the Pi's Docker (the build context is the laptop's working tree), and the simulator is reached through an `ssh` tunnel from `$SIM` (default `127.0.0.1:8080`) to the Pi's `127.0.0.1:8080`, closed on exit. It only ever starts `sim` and `sim-edge` (`up -d --build --no-deps sim sim-edge`): compose fills in `PI_TAILSCALE_IP` and `PI_TAILNET_NAME` on the laptop, so recreating `kafka` from there would bind it to the Pi's 127.0.0.1 and cut the consumer off. The Learning check still reads the laptop's consumer at `$BOARD`.
+
+Start the stack on the Pi as the README says (with `--profile sim` to add the simulator, or leave it to the script), and run the consumer on the laptop against the Pi's Kafka.
+
+| Case | Setup | Expect |
+| --- | --- | --- |
+| Switch | `PI=<host> scripts/scenario tool-wear` with `SIM-MILL` still Learning | `SIM-MILL: tool-wear. ...` and the Learning warning; `docker ps` on the laptop shows nothing new |
+| Starts only the simulator | On the Pi, `docker compose --profile sim rm -sf sim sim-edge`, then `PI=<host> scripts/scenario alarm` | `starting the sim profile...`, then the switch. On the Pi, `docker ps` shows `pi-kafka-1` and `pi-edge-1` with their old uptimes and Kafka still on the Tailscale IP |
+| No Kafka on the Pi | On the Pi, `docker compose stop kafka`, then `PI=<host> scripts/scenario alarm` | `Kafka isn't running on <host> ...`, exit 1, nothing started. Start Kafka again with the README's Pi command |
+| Report | `PI=<host> scripts/scenario` | `SIM-MILL: <scenario>`, nothing started |
+| Port taken | Something listening on the laptop's 8080 (`python3 -m http.server 8080`), then `PI=<host> scripts/scenario` | `couldn't open an ssh tunnel ... try SIM=127.0.0.1:18080`, exit 1; with that `SIM` it works |
+| Tunnel closed, port private | After any case, `pgrep -fl 'ssh -fN'` on the laptop; from the laptop, `curl -m 3 <pi-tailscale-ip>:8080/current` | No tunnel left; the curl can't connect |
+
 ## Cycles
 
 Unit tests cover the Cycle rules (`cmd/consumer/cycles_test.go`) and housekeeping working through stored observations (`cmd/consumer/store_test.go`). These steps check the real feed, a restart and a rebuild. Run the consumer as the README does, with `-continuous-cycle-timing=OKUMA`, and read Cycles from the board or the database:

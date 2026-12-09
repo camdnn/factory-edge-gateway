@@ -4,12 +4,37 @@
 #   scripts/scenario normal|tool-wear|feed-interruption|alarm   switches to it, first starting the sim profile if it isn't running
 # It asks the simulator at $SIM (default 127.0.0.1:8080), and reads whether SIM-MILL is still Learning from
 # the consumer at $BOARD (default 127.0.0.1:8090, the consumer's -addr).
-# Exit codes: 0 done, 1 no simulator answering or it refused, 2 usage.
+# With the stack on the Pi, set PI to its ssh destination (PI=pi, PI=user@pi.tailnet.ts.net): Docker commands
+# go to the Pi's Docker over ssh, and $SIM is the laptop end of an ssh tunnel to the simulator's port, which
+# stays bound to the Pi's 127.0.0.1. The Pi needs only Docker, with the ssh user in the docker group.
+# Exit codes: 0 done, 1 no simulator answering, it refused, or the Pi isn't ready, 2 usage.
 set -euo pipefail
 
 sim=${SIM:-127.0.0.1:8080}
 board=${BOARD:-127.0.0.1:8090}
+pi=${PI:-}
 compose=(docker compose -f "$(dirname "$0")/../deploy/pi/docker-compose.yml" --profile sim)
+[[ -n $pi ]] && compose=(env "DOCKER_HOST=ssh://$pi" "${compose[@]}")
+
+tmp=$(mktemp -d)
+tunneled=no
+cleanup() {
+	[[ $tunneled == yes ]] && ssh -S "$tmp/tunnel" -O exit "$pi" 2>/dev/null
+	rm -rf "$tmp"
+}
+trap cleanup EXIT
+
+# opens the tunnel from $sim to the simulator's port on the Pi, which cleanup closes; a no-op with no PI
+open_tunnel() {
+	[[ -z $pi ]] && return
+	# BatchMode: fail instead of waiting on a password or host-key prompt
+	if ! ssh -fN -o ExitOnForwardFailure=yes -o BatchMode=yes -o ConnectTimeout=10 -M -S "$tmp/tunnel" \
+		-L "$sim:127.0.0.1:8080" "$pi"; then
+		echo "couldn't open an ssh tunnel from $sim to the simulator on $pi (can \`ssh $pi\` log in without a prompt? is $sim taken? try SIM=127.0.0.1:18080)" >&2
+		exit 1
+	fi
+	tunneled=yes
+}
 
 usage() {
 	echo "usage: scripts/scenario [normal|tool-wear|feed-interruption|alarm]" >&2
@@ -17,6 +42,7 @@ usage() {
 }
 
 if [[ $# -eq 0 ]]; then
+	open_tunnel
 	if ! current=$(curl -fsS "http://$sim/scenario" 2>/dev/null); then
 		echo "no simulator answering at $sim (scripts/scenario <name> starts the sim profile)" >&2
 		exit 1
@@ -34,18 +60,27 @@ case "$1" in
 esac
 
 running=$("${compose[@]}" ps --status running --services 2>/dev/null || true)
+if [[ -n $pi ]] && ! grep -qx kafka <<<"$running"; then
+	echo "Kafka isn't running on $pi (or its Docker can't be reached over ssh): start the stack there as the README's Pi steps say" >&2
+	exit 1
+fi
 if ! grep -qx sim <<<"$running" || ! grep -qx sim-edge <<<"$running"; then
 	echo "starting the sim profile..." >&2
-	"${compose[@]}" up -d --build >&2
+	if [[ -n $pi ]]; then
+		# never kafka or edge: compose fills in PI_TAILSCALE_IP here on the laptop, so kafka would lose its Tailscale address
+		"${compose[@]}" up -d --build --no-deps sim sim-edge >&2
+	else
+		"${compose[@]}" up -d --build >&2
+	fi
 fi
+open_tunnel
 # a simulator just started takes a moment to answer
 for ((i = 0; i < ${SIM_WAIT:-60}; i++)); do
 	curl -fsS -o /dev/null "http://$sim/scenario" 2>/dev/null && break
 	sleep 1
 done
 
-body=$(mktemp)
-trap 'rm -f "$body"' EXIT
+body=$tmp/body
 if ! code=$(curl -sS -o "$body" -w '%{http_code}' -X POST -G "http://$sim/scenario" --data-urlencode "name=$1" 2>/dev/null); then
 	echo "not switched: no simulator answering at $sim" >&2
 	exit 1
