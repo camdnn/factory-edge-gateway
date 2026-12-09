@@ -37,8 +37,9 @@ Real machines (MTConnect agent)      Raspberry Pi 4                       Laptop
 - **Consumer** (`cmd/consumer`, on the laptop): reads over Tailscale, stores
   observations in SQLite, and serves a live status page per machine
   (execution state, spindle speed, part count, alarms).
-- **Simulator** (`cmd/simulation`): a fake CNC mill modeled as a state machine
-  that publishes MTConnect XML. Useful for offline development.
+- **Simulator** (`cmd/simulation`): a full MTConnect agent (`/current`,
+  `/sample`) for one simulated machine, `SIM-MILL`, running two Programs in
+  batches of 10 parts. Useful for offline development (ADR 0003).
 
 ## Real data
 

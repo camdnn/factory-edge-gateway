@@ -1,73 +1,42 @@
+// Command simulation is an MTConnect agent for one simulated machine, SIM-MILL
+// (ADR 0003). Read it as any agent: /current and /sample?from=&count=.
 package main
 
 import (
-	"encoding/json"
-	"encoding/xml"
 	"flag"
 	"log"
+	"net"
 	"net/http"
 	"time"
 
-	"github.com/camdnn/factory-edge-gateway/internal/mtconnect"
 	"github.com/camdnn/factory-edge-gateway/internal/sim"
 )
 
-// writeXML is a helper function to print out xml formatted data
-func writeXML(w http.ResponseWriter, v any) {
-	body, err := xml.MarshalIndent(v, "", "  ")
-	if err != nil {
-		log.Printf("encode xml: %v", err)
-		http.Error(w, "internal error", http.StatusInternalServerError)
-		return
-	}
-	w.Header().Set("Content-Type", "application/xml; charset=utf-8")
-
-	if _, err = w.Write([]byte(xml.Header)); err != nil {
-		log.Printf("write status: %v", err)
-	}
-	if _, err = w.Write(body); err != nil {
-		log.Printf("write status: %v", err)
-	}
-}
+// tick is how often the simulated clock catches up with the real one.
+const tick = 100 * time.Millisecond
 
 func main() {
-	// flags for addr and seed
-	addr := flag.String("addr", ":8080", "host address")
-	seed := flag.Uint64("seed", uint64(time.Now().UnixNano()), "seed value for random number generator")
-	flag.Parse() // read cmdl
+	addr := flag.String("addr", ":8080", "address to serve MTConnect on")
+	seed := flag.Uint64("seed", uint64(time.Now().UnixNano()), "seed for the jitter in part times")
+	flag.Parse()
 
-	// new cnc instance
-	cnc := sim.NewCNC("cnc-1", *seed)
+	ln, err := net.Listen("tcp", *addr)
+	if err != nil {
+		log.Fatal(err)
+	}
+	log.Printf("simulator: MTConnect agent for %s on http://%s/current (seed %d)", sim.Machine, ln.Addr(), *seed)
+	log.Fatal(serve(ln, *seed))
+}
 
-	// go routine to step the machine
-	// ticker sends ticks for each interval d (.1 second in this case)
+// serve runs a new agent on ln, its simulated clock following the real one.
+func serve(ln net.Listener, seed uint64) error {
+	last := time.Now()
+	a := sim.NewAgent(last, seed)
 	go func() {
-		ticker := time.NewTicker(100 * time.Millisecond)
-		defer ticker.Stop()
-		for range ticker.C {
-			// step .1 seconds at a time
-			cnc.Step(100 * time.Millisecond)
+		for now := range time.Tick(tick) {
+			a.Step(now.Sub(last))
+			last = now
 		}
 	}()
-
-	// Function Go calls for each Request
-	// w -> write Response (create json)
-	// r -> hold request
-	http.HandleFunc("GET /status", func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		if err := json.NewEncoder(w).Encode(cnc.Snapshot(time.Now())); err != nil {
-			log.Printf("write status: %v", err)
-		}
-	})
-
-	// prints xml formatted data to current path
-	http.HandleFunc("GET /current", func(w http.ResponseWriter, r *http.Request) {
-		writeXML(w, mtconnect.FromStatus(cnc.Snapshot(time.Now())))
-	})
-
-	// start a connection with addr
-	log.Printf("simulator (json formatted) listening on http://localhost%s/status (seed %d)", *addr, *seed)
-	log.Printf("simulator (xml formatted) listening on http://localhost%s/status (seed %d)", *addr, *seed)
-	// Pass nil to use default router
-	log.Fatal(http.ListenAndServe(*addr, nil))
+	return http.Serve(ln, a)
 }
