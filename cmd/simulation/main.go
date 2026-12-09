@@ -38,5 +38,6 @@ func serve(ln net.Listener, seed uint64) error {
 			last = now
 		}
 	}()
-	return http.Serve(ln, a)
+	srv := &http.Server{Handler: a, ReadHeaderTimeout: 5 * time.Second, WriteTimeout: 10 * time.Second}
+	return srv.Serve(ln)
 }

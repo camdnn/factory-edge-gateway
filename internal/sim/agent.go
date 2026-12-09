@@ -96,26 +96,35 @@ func (a *Agent) publish(item int, value string, at time.Time) {
 }
 
 func (a *Agent) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	status, doc := a.answer(r)
+	if doc == nil {
+		http.NotFound(w, r)
+		return
+	}
+	// written without the lock, so a slow client can't stall the clock or other clients
+	writeXML(w, status, doc)
+}
+
+// answer is the HTTP status and MTConnect document for r, or nil for a path an agent doesn't serve.
+func (a *Agent) answer(r *http.Request) (int, any) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	first := a.buf[0].seq
 	switch r.URL.Path {
 	case "/current":
-		a.write(w, a.latest, first, a.next)
+		return http.StatusOK, a.document(a.latest, first, a.next)
 	case "/sample":
 		from, err := first, error(nil) // no from: the oldest observation still in the buffer
 		if f := r.URL.Query().Get("from"); f != "" {
 			from, err = strconv.ParseUint(f, 10, 64)
 		}
 		if err != nil || from < first || from > a.next {
-			writeError(w, fmt.Sprintf("'from' must be between %d and %d", first, a.next))
-			return
+			return outOfRange(fmt.Sprintf("'from' must be between %d and %d", first, a.next))
 		}
 		count := countLimit
 		if c := r.URL.Query().Get("count"); c != "" {
 			if count, err = strconv.Atoi(c); err != nil || count < 1 || count > countLimit {
-				writeError(w, fmt.Sprintf("'count' must be between 1 and %d", countLimit))
-				return
+				return outOfRange(fmt.Sprintf("'count' must be between 1 and %d", countLimit))
 			}
 		}
 		i := int(from - first)
@@ -124,15 +133,14 @@ func (a *Agent) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if len(recs) > 0 {
 			next = recs[len(recs)-1].seq + 1
 		}
-		a.write(w, recs, first, next)
-	default:
-		http.NotFound(w, r)
+		return http.StatusOK, a.document(recs, first, next)
 	}
+	return 0, nil
 }
 
-// write answers with an MTConnectStreams document holding recs, telling the
-// client to read on from next.
-func (a *Agent) write(w http.ResponseWriter, recs []record, first, next uint64) {
+// document is an MTConnectStreams document holding recs, telling the client to
+// read on from next. It copies what it needs, so it can be written after the lock is released.
+func (a *Agent) document(recs []record, first, next uint64) streams {
 	doc := streams{
 		Header: header{CreationTime: a.now.UTC().Format(time.RFC3339), Sender: "sim", InstanceID: a.instance,
 			BufferSize: BufferSize, FirstSequence: first, LastSequence: a.next - 1, NextSequence: next},
@@ -165,11 +173,11 @@ func (a *Agent) write(w http.ResponseWriter, recs []record, first, next uint64) 
 		}
 		(*list).Items = append((*list).Items, e)
 	}
-	writeXML(w, http.StatusOK, doc)
+	return doc
 }
 
-func writeError(w http.ResponseWriter, text string) {
-	writeXML(w, http.StatusBadRequest, errorDoc{Error: agentError{Code: "OUT_OF_RANGE", Text: text}})
+func outOfRange(text string) (int, any) {
+	return http.StatusBadRequest, errorDoc{Error: agentError{Code: "OUT_OF_RANGE", Text: text}}
 }
 
 func writeXML(w http.ResponseWriter, status int, v any) {
