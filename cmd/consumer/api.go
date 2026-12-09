@@ -119,6 +119,11 @@ func serve(addr string, store *Store, state *pipelineState) {
 // every past Cycle, after a real process change. The board never calls it.
 func resetBaseline(store *Store) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
+		// browsers send Origin with any web page's POST, cross-site or DNS-rebound; curl never does
+		if r.Header.Get("Origin") != "" {
+			http.Error(w, "reset with scripts/baseline-reset, not from a web page", http.StatusForbidden)
+			return
+		}
 		q := r.URL.Query()
 		machine, program := q.Get("machine"), q.Get("program")
 		if machine == "" || program == "" {
