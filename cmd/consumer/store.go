@@ -63,6 +63,11 @@ CREATE TABLE IF NOT EXISTS baselines (
 	nanos INTEGER NOT NULL, learned_at TEXT NOT NULL, learned_from INTEGER NOT NULL,
 	PRIMARY KEY (machine, program)
 );
+-- a deliberate Baseline reset: only Cycles ending after 'after' (agent clock) learn it again
+CREATE TABLE IF NOT EXISTS baseline_resets (
+	machine TEXT NOT NULL, program TEXT NOT NULL, after TEXT NOT NULL,
+	PRIMARY KEY (machine, program)
+);
 CREATE INDEX IF NOT EXISTS cycles_program ON cycles (machine, program, end);
 CREATE INDEX IF NOT EXISTS status_changes_machine ON status_changes (machine);
 CREATE INDEX IF NOT EXISTS status_changes_at ON status_changes (at);
@@ -565,7 +570,8 @@ type LateGap struct {
 // SaveCycles deletes the Cycle spanning each late Gap, then stores new Cycles,
 // each machine's progress and newly learned Baselines, all together, so a restart
 // neither loses nor repeats a Cycle, a correction or a Baseline. A Cycle already
-// stored is ignored, and so is a Baseline for a Program that already has one.
+// stored is ignored, and so is a Baseline for a Program that already has one, or
+// that was learned from Cycles before the Program's Baseline was last reset.
 func (s *Store) SaveCycles(late []LateGap, cycles []Cycle, progress map[string]CycleProgress, baselines []Baseline) error {
 	tx, err := s.db.Begin()
 	if err != nil {
@@ -605,8 +611,12 @@ func (s *Store) SaveCycles(late []LateGap, cycles []Cycle, progress map[string]C
 		}
 	}
 	for _, b := range baselines {
-		if _, err := tx.Exec(`INSERT OR IGNORE INTO baselines VALUES (?,?,?,?,?)`, b.Machine, b.Program,
-			int64(b.Time), b.LearnedAt.UTC().Format(tsFormat), b.LearnedFrom); err != nil {
+		// housekeeping that read Cycles from before a reset must not learn from them
+		learnedAt := b.LearnedAt.UTC().Format(tsFormat)
+		if _, err := tx.Exec(`INSERT OR IGNORE INTO baselines SELECT ?,?,?,?,? WHERE NOT EXISTS (
+				SELECT 1 FROM baseline_resets r WHERE r.machine = ? AND r.program = ? AND (SELECT COUNT(*) FROM cycles c
+					WHERE c.machine = r.machine AND c.program = r.program AND NOT c.interrupted AND c.end > r.after AND c.end <= ?) < ?)`,
+			b.Machine, b.Program, int64(b.Time), learnedAt, b.LearnedFrom, b.Machine, b.Program, learnedAt, b.LearnedFrom); err != nil {
 			return err
 		}
 	}
@@ -652,6 +662,7 @@ func (s *Store) Learning() (map[string]Learning, error) {
 	rows, err = s.db.Query(`SELECT machine, program, start, end FROM (
 			SELECT *, ROW_NUMBER() OVER (PARTITION BY machine, program ORDER BY end) AS n FROM cycles
 			WHERE NOT interrupted AND NOT EXISTS (SELECT 1 FROM baselines b WHERE b.machine = cycles.machine AND b.program = cycles.program)
+				AND end > `+resetAfter+`
 		) WHERE n <= ? ORDER BY end`, cyclesToLearn)
 	if err != nil {
 		return nil, err
@@ -676,11 +687,44 @@ func (s *Store) Learning() (map[string]Learning, error) {
 	return out, rows.Err()
 }
 
+// resetAfter is, in a query over cycles, when its machine and Program's Baseline was last
+// reset, or empty if never: only Cycles ending after it learn the Baseline. Timestamps are all
+// UTC in tsFormat, so comparing them as text orders them by time.
+const resetAfter = `COALESCE((SELECT r.after FROM baseline_resets r WHERE r.machine = cycles.machine AND r.program = cycles.program), '')`
+
+// ResetBaseline clears machine and program's Baseline so that the next cyclesToLearn
+// non-Interrupted Cycles, those ending after its newest stored Cycle (or after the Baseline
+// was learned, if a rebuild has cleared its Cycles), learn it again. Every Cycle is kept.
+// It reports false, and changes nothing, if the Program has neither Cycles nor a Baseline.
+func (s *Store) ResetBaseline(machine, program string) (bool, error) {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return false, err
+	}
+	defer tx.Rollback()
+	var newest sql.NullString
+	if err := tx.QueryRow(`SELECT COALESCE((SELECT MAX(end) FROM cycles WHERE machine = ? AND program = ?),
+		(SELECT learned_at FROM baselines WHERE machine = ? AND program = ?))`, machine, program, machine, program).Scan(&newest); err != nil {
+		return false, err
+	}
+	if !newest.Valid {
+		return false, nil
+	}
+	if _, err := tx.Exec(`DELETE FROM baselines WHERE machine = ? AND program = ?`, machine, program); err != nil {
+		return false, err
+	}
+	if _, err := tx.Exec(`INSERT INTO baseline_resets VALUES (?,?,?) ON CONFLICT (machine, program) DO UPDATE SET after=excluded.after`,
+		machine, program, newest.String); err != nil {
+		return false, err
+	}
+	return true, tx.Commit()
+}
+
 // ProgramKey names one Program on one machine.
 type ProgramKey struct{ Machine, Program string }
 
 // RecentCycles returns the n newest Cycles of each machine and Program, newest
-// first, and how many non-Interrupted Cycles each has ever had.
+// first, and how many non-Interrupted Cycles each has had since its Baseline was last reset.
 func (s *Store) RecentCycles(n int) ([]Cycle, map[ProgramKey]int, error) {
 	rows, err := s.db.Query(`SELECT machine, program, start, end, interrupted FROM (
 			SELECT *, ROW_NUMBER() OVER (PARTITION BY machine, program ORDER BY end DESC) AS age FROM cycles
@@ -708,7 +752,7 @@ func (s *Store) RecentCycles(n int) ([]Cycle, map[ProgramKey]int, error) {
 		return nil, nil, err
 	}
 
-	rows, err = s.db.Query(`SELECT machine, program, COUNT(*) FROM cycles WHERE NOT interrupted GROUP BY machine, program`)
+	rows, err = s.db.Query(`SELECT machine, program, COUNT(*) FROM cycles WHERE NOT interrupted AND end > ` + resetAfter + ` GROUP BY machine, program`)
 	if err != nil {
 		return nil, nil, err
 	}

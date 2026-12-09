@@ -905,3 +905,110 @@ func TestFindNewCyclesLearnsWithoutLateGapCycle(t *testing.T) {
 	wantBaseline(t, s, Baseline{Machine: "OKUMA", Program: "P1", Time: time.Minute,
 		LearnedAt: time.Date(2026, 11, 10, 11, 2, 0, 0, time.UTC), LearnedFrom: 10})
 }
+
+// A reset clears only its own Baseline and keeps every Cycle; that Program counts from 0/10 again.
+func TestStoreResetBaseline(t *testing.T) {
+	s := openTestStore(t)
+	var cycles []Cycle
+	for i := range 11 {
+		start := t0.Add(time.Duration(i) * time.Minute)
+		cycles = append(cycles,
+			Cycle{Machine: "OKUMA", Program: "HOB", Start: start, End: start.Add(50 * time.Second)},
+			Cycle{Machine: "OKUMA", Program: "TRAN", Start: start, End: start.Add(19 * time.Second)})
+	}
+	learnt := t0.Add(9*time.Minute + 50*time.Second)
+	hob := Baseline{Machine: "OKUMA", Program: "HOB", Time: 50 * time.Second, LearnedAt: learnt, LearnedFrom: 10}
+	tran := Baseline{Machine: "OKUMA", Program: "TRAN", Time: 19 * time.Second, LearnedAt: learnt.Add(-31 * time.Second), LearnedFrom: 10}
+	if err := s.SaveCycles(nil, cycles, nil, []Baseline{hob, tran}); err != nil {
+		t.Fatal(err)
+	}
+
+	if ok, err := s.ResetBaseline("OKUMA", "HOB"); err != nil || !ok {
+		t.Fatalf("ResetBaseline = %v, %v; want true", ok, err)
+	}
+	l, err := s.Learning()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if b := l["OKUMA"].Baselines; !reflect.DeepEqual(b, map[string]Baseline{"TRAN": tran}) {
+		t.Errorf("Baselines = %+v, want only TRAN's", b)
+	}
+	if c := l["OKUMA"].Cycles["HOB"]; len(c) != 0 {
+		t.Errorf("HOB Cycles to learn from = %s, want none: the next 10 Cycles learn it", show(c))
+	}
+	recent, counts, err := s.RecentCycles(100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(recent) != 22 {
+		t.Errorf("%d Cycles after the reset, want all 22", len(recent))
+	}
+	if want := (map[ProgramKey]int{{Machine: "OKUMA", Program: "TRAN"}: 11}); fmt.Sprint(counts) != fmt.Sprint(want) {
+		t.Errorf("non-Interrupted counts = %v, want %v: HOB has none since its reset", counts, want)
+	}
+
+	for _, k := range []ProgramKey{{Machine: "OKUMA", Program: "1E"}, {Machine: "Mazak", Program: "HOB"}} {
+		if ok, err := s.ResetBaseline(k.Machine, k.Program); err != nil || ok {
+			t.Errorf("ResetBaseline(%s) = %v, %v; want false: no such machine and Program", k, ok, err)
+		}
+	}
+	// a rebuild clears the Cycles but not the Baselines, which can still be reset
+	if err := s.SaveCycles(nil, nil, nil, []Baseline{{Machine: "SIM", Program: "P1", Time: time.Minute, LearnedAt: t0, LearnedFrom: 10}}); err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := s.ResetBaseline("SIM", "P1"); err != nil || !ok {
+		t.Errorf("ResetBaseline(SIM P1) = %v, %v; want true: it has a Baseline", ok, err)
+	}
+	if l, err := s.Learning(); err != nil || len(l["SIM"].Baselines) != 0 {
+		t.Errorf("SIM Baselines after reset = %+v, %v; want none", l["SIM"].Baselines, err)
+	}
+}
+
+// After a reset, the next 10 non-Interrupted Cycles learn a new Baseline; the Cycles before it don't count.
+func TestFindNewCyclesLearnsAgainAfterReset(t *testing.T) {
+	s := openTestStore(t)
+	secs := []int{600, 600, 600, 600, 600, 600, 600, 600, 600, 600, 600, 600, -900}
+	for range 10 {
+		secs = append(secs, 700) // after a process change
+	}
+	obs := numberedFrom(timed(secs...), 1)
+	before := obs[:4+12] // up to the end of the 12th 600 s Cycle
+	housekeepEach(t, s, insert(s, before))
+	wantBaseline(t, s, Baseline{Machine: "OKUMA", Program: "P1", Time: 10 * time.Minute,
+		LearnedAt: t0.Add(100 * time.Minute), LearnedFrom: 10})
+
+	if ok, err := s.ResetBaseline("OKUMA", "P1"); err != nil || !ok {
+		t.Fatalf("ResetBaseline = %v, %v; want true", ok, err)
+	}
+	housekeepEach(t, s, nothing, insert(s, obs[len(before):]))
+	wantBaseline(t, s, Baseline{Machine: "OKUMA", Program: "P1", Time: 700 * time.Second,
+		LearnedAt: t0.Add(15100 * time.Second), LearnedFrom: 10})
+	recent, counts, err := s.RecentCycles(100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(recent) != 23 || counts[ProgramKey{Machine: "OKUMA", Program: "P1"}] != 10 {
+		t.Errorf("%d Cycles, %d non-Interrupted since the reset; want all 23 kept, 10 since", len(recent), counts[ProgramKey{Machine: "OKUMA", Program: "P1"}])
+	}
+}
+
+// Housekeeping that read the Cycles before a reset must not save a Baseline learned from them after it.
+func TestStoreStaleBaselineAfterReset(t *testing.T) {
+	s := openTestStore(t)
+	var cycles []Cycle
+	for i := range 10 {
+		start := t0.Add(time.Duration(i) * time.Minute)
+		cycles = append(cycles, Cycle{Machine: "OKUMA", Program: "P1", Start: start, End: start.Add(50 * time.Second)})
+	}
+	if err := s.SaveCycles(nil, cycles, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.ResetBaseline("OKUMA", "P1"); err != nil {
+		t.Fatal(err)
+	}
+	stale := Baseline{Machine: "OKUMA", Program: "P1", Time: 50 * time.Second, LearnedAt: cycles[9].End, LearnedFrom: 10}
+	if err := s.SaveCycles(nil, nil, nil, []Baseline{stale}); err != nil {
+		t.Fatal(err)
+	}
+	wantBaseline(t, s, Baseline{})
+}

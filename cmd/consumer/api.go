@@ -3,6 +3,7 @@ package main
 import (
 	_ "embed"
 	"encoding/json"
+	"fmt"
 	"log"
 	"net/http"
 	"time"
@@ -108,6 +109,34 @@ func serve(addr string, store *Store, state *pipelineState) {
 		writeJSON(w, items)
 	})
 
+	http.HandleFunc("POST /api/baselines/reset", resetBaseline(store))
+
 	log.Printf("status board on http://%s", addr)
 	log.Fatal(http.ListenAndServe(addr, nil))
+}
+
+// resetBaseline relearns one machine and Program's Baseline from its next Cycles, keeping
+// every past Cycle, after a real process change. The board never calls it.
+func resetBaseline(store *Store) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		q := r.URL.Query()
+		machine, program := q.Get("machine"), q.Get("program")
+		if machine == "" || program == "" {
+			http.Error(w, "give both machine and program", http.StatusBadRequest)
+			return
+		}
+		ok, err := store.ResetBaseline(machine, program)
+		if err != nil {
+			log.Printf("api: reset baseline: %v", err)
+			http.Error(w, "internal error", http.StatusInternalServerError)
+			return
+		}
+		if !ok {
+			http.Error(w, fmt.Sprintf("no Cycles or Baseline of %s on %s", program, machine), http.StatusNotFound)
+			return
+		}
+		log.Printf("reset the Baseline of %s on %s: Learning (0/%d)", program, machine, cyclesToLearn)
+		w.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(w).Encode(map[string]any{"machine": machine, "program": program, "reset": true})
+	}
 }

@@ -67,6 +67,18 @@ The board's **Cycle monitor** section, below the machines table, draws the same 
 - No buttons, links or other controls: the board is read-only.
 - Machine names read as the agents report them, so `SIM-MILL` sits apart from `OKUMA` and `Mazak`.
 
+### Baseline reset
+
+`scripts/baseline-reset <machine> <program>` calls `POST /api/baselines/reset?machine=<m>&program=<p>` on the consumer (at `$BOARD`, default `127.0.0.1:8090`), which clears that Baseline and keeps every Cycle. It prints `reset: ...` and exits 0, or `not reset (404): no Cycles or Baseline of <p> on <m>` and exits 1 for a machine and Program with neither. With the consumer running on the live feed and every Okuma Program learned:
+
+1. `scripts/baseline-reset OKUMA TRAN` prints `reset: TRAN on OKUMA is Learning (0/10) ...`; `scripts/baseline-reset OKUMA NOPE` prints `not reset (404)`.
+2. The board's TRAN row reads "Learning (0/10)" with grey bars at once, and its past Cycles are still there. The other Programs keep their Baselines, and `sqlite3 observations.db "SELECT * FROM baseline_resets"` shows when TRAN was reset (the end of its newest Cycle then).
+3. The count goes up with each non-Interrupted TRAN Cycle, one per Okuma loop (about 25 minutes), and after 10 of them, about 4 hours later, TRAN has a new Baseline close to 19 s and its Cycles read Normal again.
+
+Checked on 2026-12-08 against a scratch database: the script's reset and 404, the Baseline cleared, the Cycle kept and the board's row at Learning (0/10). Step 3 on the live feed has not been run yet; `TestFindNewCyclesLearnsAgainAfterReset` covers it.
+
+A rebuild after a reset finds the Cycles before it with the 5 s floor, not a quarter of the Baseline that was cleared, so in the rare case of a part count increase between the two it can find one more Cycle than before.
+
 A single Cycle much longer than the rest (such as an hours-long Cycle of the TRAN Program) flattens that row's other bars. That is the scaling working, not a bug.
 
 A rebuild covers only observations still within the 7-day retention, so Cycles older than that are lost for good once cleared. A Gap starts a new batch (ADR 0004), so no Cycle is ever timed across one: a Cycle far longer than its Program's normal time is real, not a Gap. A Gap can reach the consumer in a later Kafka fetch than the observations after it, after housekeeping has worked past them. Housekeeping then deletes the one Cycle per machine that spans the Gap, and starts a new batch if a machine is still timing from a part before it (ADR 0006), so no rebuild is needed.
