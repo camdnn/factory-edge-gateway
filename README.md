@@ -105,6 +105,10 @@ cd deploy/pi
 PI_TAILNET_NAME=<pi-name>.<tailnet>.ts.net PI_TAILSCALE_IP=$(tailscale ip -4) docker compose up -d --build
 ```
 
+`<pi-name>.<tailnet>.ts.net` is the Pi's MagicDNS name: on the Pi,
+`tailscale status --self --json | jq -r .Self.DNSName` prints it (drop the
+trailing dot).
+
 On the laptop (joined to the same tailnet):
 
 ```sh
