@@ -48,9 +48,14 @@ func warmLine(t *testing.T) *line {
 			t.Fatalf("%s has no Baseline after warming up", program)
 		}
 	}
-	for !slices.ContainsFunc(l.step(), func(o mtconnect.Observation) bool { return o.Type == "Program" && o.Value == "BRACKET" }) {
-	}
+	l.until(func(o mtconnect.Observation) bool { return o.Type == "Program" && o.Value == "BRACKET" })
 	return l
+}
+
+// until steps until the simulator publishes an observation that matches.
+func (l *line) until(match func(mtconnect.Observation) bool) {
+	for !slices.ContainsFunc(l.step(), match) {
+	}
 }
 
 // read reads everything the agent has published and finds its Cycles, as the consumer would.
@@ -180,6 +185,22 @@ func TestScenarioToolWear(t *testing.T) {
 	for _, c := range after[1:] {
 		if !near(c, 1) {
 			t.Errorf("%s Cycle at %v took %.3f × normal after a tool change, want 1", c.Program, c.End, ratio(c))
+		}
+	}
+}
+
+func TestScenarioToolWearAcrossBatches(t *testing.T) {
+	l := warmLine(t)
+	l.until(func(o mtconnect.Observation) bool { return o.Type == "PartCount" && o.Value == "7" })
+	l.agent.SetScenario(sim.ToolWear)
+	worn := l.run(12 * time.Minute)[1:]
+
+	// part 8 was being cut, so it finishes at its normal time and BRACKET's parts 9 and 10 are the wear's Cycles 1 and 2. HOUSING's
+	// first part has no Cycle and adds no wear, so its first Cycle is the wear's 3rd: 4 points on, not 8
+	for i, want := range []float64{1.04, 1.08, 1.12, 1.16, 1.20, 1.24, 1.28, 1.32, 1.36, 1.40, 1.40} {
+		program := map[bool]string{true: "BRACKET", false: "HOUSING"}[i < 2]
+		if c := worn[i]; c.Program != program || !near(c, want) {
+			t.Errorf("worn Cycle %d: %s took %.3f × normal, want %s at %.2f", i+1, c.Program, ratio(c), program, want)
 		}
 	}
 }
