@@ -277,6 +277,33 @@ func TestStoreRecentCyclesPerProgram(t *testing.T) {
 	}
 }
 
+// Drifting judges only the non-Interrupted Cycles after the Baseline was learned, oldest first.
+func TestStoreTimesSinceBaselines(t *testing.T) {
+	s := openTestStore(t)
+	cycle := func(program string, end, seconds int, interrupted bool) Cycle {
+		e := t0.Add(time.Duration(end) * time.Minute)
+		return Cycle{Machine: "OKUMA", Program: program, Start: e.Add(-time.Duration(seconds) * time.Second), End: e, Interrupted: interrupted}
+	}
+	cycles := []Cycle{
+		cycle("1E", 10, 600, false), // the last the Baseline was learned from
+		cycle("1E", 30, 640, false),
+		cycle("1E", 20, 620, false),
+		cycle("1E", 40, 900, true),
+		cycle("TRAN", 50, 19, false), // still Learning
+	}
+	b := Baseline{Machine: "OKUMA", Program: "1E", Time: 10 * time.Minute, LearnedAt: t0.Add(10 * time.Minute), LearnedFrom: 10}
+	if err := s.SaveCycles(nil, cycles, nil, []Baseline{b}); err != nil {
+		t.Fatal(err)
+	}
+	got, err := s.TimesSinceBaselines()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := "map[{OKUMA 1E}:[10m20s 10m40s]]"; fmt.Sprint(got) != want {
+		t.Errorf("TimesSinceBaselines = %v, want %s", got, want)
+	}
+}
+
 // Cycles come from what housekeeping reads after its progress point, so a replay, which
 // stores nothing new, can never be read twice.
 func TestStoreReplaysNotReadForCycles(t *testing.T) {

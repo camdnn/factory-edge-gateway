@@ -63,6 +63,7 @@ The board's **Cycle monitor** section, below the machines table, draws the same 
 - One row per Okuma Program, each showing the Program, its latest Cycle time against its Baseline (e.g. `10m 56s vs 10m 55s`, just `19s` while Learning), the latest Cycle's health and its last 10 Cycles as bars, oldest on the left, scaled to the row's longest Cycle.
 - One `Mazak` row reading "No cycles yet.": its part count never increases.
 - "Learning (n/10)" and grey bars while a Program has no Baseline. Once it has one, the latest Cycle reads Normal, Slow or Fast, and bars are green for Normal, yellow for Slow and Fast and red for Interrupted. The Cycles a Baseline was learned from stay grey. On the live Okuma feed every Program has its Baseline within a few hours, and nearly every Cycle is Normal.
+- A yellow **Drifting** badge beside the Program when its recent Cycles keep running long (see `GLOSSARY.md`). The live Okuma feed runs steady, so expect none there; `cmd/consumer/cycles_test.go` covers when it starts, stays and clears.
 - No buttons, links or other controls: the board is read-only.
 - Machine names read as the agents report them, so `SIM-MILL` sits apart from `OKUMA` and `Mazak`.
 

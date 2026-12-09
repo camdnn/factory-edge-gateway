@@ -59,6 +59,7 @@
   .bars span { width: 8px; border-radius: 2px 2px 0 0; background: var(--off); }
   .bars .Normal { background: var(--ok); } .bars .Slow, .bars .Fast { background: var(--warn); } .bars .Interrupted { background: var(--bad); }
   .health { font-weight: 600; }
+  .pill.Drifting { background: var(--warn); color: #1a1300; margin-left: 6px; }
   .health.Normal { color: var(--ok); } .health.Slow, .health.Fast { color: var(--warn); } .health.Interrupted { color: var(--bad); } .health.Learning { color: var(--muted); font-weight: 400; }
 
   .sub, .ev, td { overflow-wrap: anywhere; }
@@ -148,7 +149,7 @@ function renderCycles(ms, cs) {
       // while Learning, say how far it has got, even when the latest Cycle was Interrupted
       const learning = c.baseline ? "" : `Learning (${c.learning}/${c.learn_from})`;
       const health = latest.health === "Learning" ? learning : latest.health + (learning ? ` <span class="muted">· ${learning}</span>` : "");
-      return `<tr><td class="name">${esc(n)}</td><td>${esc(c.program)}</td>
+      return `<tr><td class="name">${esc(n)}</td><td>${esc(c.program)}${c.drifting ? ` <span class="pill Drifting" title="Recent cycles running long: likely tool wear">Drifting</span>` : ""}</td>
         <td class="num">${duration(latest.seconds)}${c.baseline ? ` <span class="muted">vs ${duration(c.baseline)}</span>` : ""}</td>
         <td class="health ${latest.health}">${health}</td><td><div class="bars">${bars}</div></td></tr>`;
     });

@@ -53,7 +53,7 @@ A Program's normal Cycle time: the median of the first 10 non-Interrupted Cycles
 _Avoid_: Target, expected time, average
 
 **Drifting**:
-A mark on a Program, not on a Cycle, saying its recent Cycles have been running well above its Baseline and getting longer: the usual sign of tool wear. It stays until Cycles return to normal, so a Program can be Drifting while its latest Cycle is Normal or Slow.
+A mark on a Program, not on a Cycle, saying its recent Cycles have been running well above its Baseline and getting longer: the usual sign of tool wear. Judged on the non-Interrupted Cycles since the Baseline was learned, once there are at least 6: it starts when the median of the last 5 is more than 10% above the Baseline and at least 4 of those 5 were longer than the Cycle before. It stays while that median alone is more than 10% above, so a Program can be Drifting while its latest Cycle is Normal or Slow, and clears when it falls back to 10% or less.
 _Avoid_: Trend, degradation
 
 **Scenario**:

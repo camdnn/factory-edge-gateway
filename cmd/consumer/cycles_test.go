@@ -309,10 +309,13 @@ func TestCycleRowsOnePerMachineAndProgram(t *testing.T) {
 		cycle("OKUMA", "TRAN", 25, 18, true),
 	}, map[ProgramKey]int{{Machine: "OKUMA", Program: "TRAN"}: 1, {Machine: "OKUMA", Program: "1E"}: 14},
 		map[string]Learning{"OKUMA": {Baselines: map[string]Baseline{"1E": {Machine: "OKUMA", Program: "1E", Time: 588 * time.Second,
-			LearnedAt: time.Date(2026, 11, 10, 4, 20, 0, 0, time.UTC), LearnedFrom: 10}}}})
+			LearnedAt: time.Date(2026, 11, 10, 4, 20, 0, 0, time.UTC), LearnedFrom: 10}}}},
+		// the median of the last 5 is 660 s, over 10% above 588 s, and each is longer than the one before
+		map[ProgramKey][]time.Duration{{Machine: "OKUMA", Program: "1E"}: {600 * time.Second, 620 * time.Second, 640 * time.Second,
+			660 * time.Second, 680 * time.Second, 700 * time.Second}})
 
 	want := []CycleRow{
-		{Machine: "OKUMA", Program: "1E", Learning: 10, LearnFrom: 10, Baseline: 588, Recent: []RecentCycle{
+		{Machine: "OKUMA", Program: "1E", Learning: 10, LearnFrom: 10, Baseline: 588, Drifting: true, Recent: []RecentCycle{
 			{End: time.Date(2026, 11, 10, 4, 35, 0, 0, time.UTC), Seconds: 612, Health: HealthNormal},
 			{End: time.Date(2026, 11, 10, 4, 30, 0, 0, time.UTC), Seconds: 690, Health: HealthSlow},
 			{End: time.Date(2026, 11, 10, 4, 20, 0, 0, time.UTC), Seconds: 656, Health: HealthLearning}}},
@@ -470,5 +473,69 @@ func TestCyclesFloorOnceLearned(t *testing.T) {
 	}, nil, p, false)
 	if want := "[P1 1m0s]"; show(got) != want {
 		t.Errorf("cycles = %s, want %s", show(got), want)
+	}
+}
+
+// drifts writes whether a Program with a 100 s Baseline is Drifting after each of
+// its Cycles since the Baseline, taking secs each: "D" for Drifting, "." for not.
+func drifts(secs ...int) string {
+	var times []time.Duration
+	s := ""
+	for _, n := range secs {
+		times = append(times, time.Duration(n)*time.Second)
+		if drifting(times, 100*time.Second) {
+			s += "D"
+		} else {
+			s += "."
+		}
+	}
+	return s
+}
+
+// the median of the last 5 passes 110 s at the 6th Cycle (104..120), with every one longer than the one before
+func TestDriftingStaircase(t *testing.T) {
+	if got, want := drifts(100, 104, 108, 112, 116, 120, 124), ".....DD"; got != want {
+		t.Errorf("drifting = %s, want %s", got, want)
+	}
+}
+
+// a worn tool that has stopped getting worse stays flagged at +40%, with no Cycle longer than the one before
+func TestDriftingHoldsAtAPlateau(t *testing.T) {
+	if got, want := drifts(100, 104, 108, 112, 116, 120, 124, 128, 132, 136, 140, 140, 140, 140, 140, 140), ".....DDDDDDDDDDD"; got != want {
+		t.Errorf("drifting = %s, want %s", got, want)
+	}
+}
+
+// one step down among the last 5 leaves the median high, so it stays
+func TestDriftingSurvivesAJitteryStep(t *testing.T) {
+	if got, want := drifts(100, 104, 108, 112, 116, 120, 124, 128, 121, 132, 136), ".....DDDDDD"; got != want {
+		t.Errorf("drifting = %s, want %s", got, want)
+	}
+}
+
+// the median of 136 140 110 110 110 is 110, exactly 10% above, so it clears and stays clear near the Baseline
+func TestDriftingClearsNearTheBaseline(t *testing.T) {
+	if got, want := drifts(100, 104, 108, 112, 116, 120, 124, 128, 132, 136, 140, 110, 110, 110, 100, 102, 98), ".....DDDDDDDD...."; got != want {
+		t.Errorf("drifting = %s, want %s", got, want)
+	}
+}
+
+// 5 long, ever longer Cycles are not enough: it needs a 6th
+func TestDriftingNeedsSixCycles(t *testing.T) {
+	if got, want := drifts(120, 130, 140, 150, 160, 170), ".....D"; got != want {
+		t.Errorf("drifting = %s, want %s", got, want)
+	}
+}
+
+func TestDriftingNotFromOneLongCycle(t *testing.T) {
+	if got, want := drifts(100, 100, 100, 100, 100, 100, 300, 100, 100), "........."; got != want {
+		t.Errorf("drifting = %s, want %s", got, want)
+	}
+}
+
+// Cycles long from the start but not getting longer never start it
+func TestDriftingNeedsCyclesGettingLonger(t *testing.T) {
+	if got, want := drifts(140, 140, 140, 140, 140, 140, 140, 140), "........"; got != want {
+		t.Errorf("drifting = %s, want %s", got, want)
 	}
 }

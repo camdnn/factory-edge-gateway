@@ -724,3 +724,34 @@ func (s *Store) RecentCycles(n int) ([]Cycle, map[ProgramKey]int, error) {
 	}
 	return recent, counts, rows.Err()
 }
+
+// TimesSinceBaselines returns how long each non-Interrupted Cycle since its Program's Baseline
+// was learned took, oldest first, for each machine and Program with a Baseline: what Drifting judges.
+func (s *Store) TimesSinceBaselines() (map[ProgramKey][]time.Duration, error) {
+	// timestamps are all UTC in tsFormat, so comparing them as text orders them by time
+	rows, err := s.db.Query(`SELECT c.machine, c.program, c.start, c.end FROM cycles c
+		JOIN baselines b ON b.machine = c.machine AND b.program = c.program
+		WHERE NOT c.interrupted AND c.end > b.learned_at ORDER BY c.end`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := map[ProgramKey][]time.Duration{}
+	for rows.Next() {
+		var k ProgramKey
+		var start, end string
+		if err := rows.Scan(&k.Machine, &k.Program, &start, &end); err != nil {
+			return nil, err
+		}
+		from, err := time.Parse(tsFormat, start)
+		if err != nil {
+			return nil, fmt.Errorf("cycle of %s: %w", k.Machine, err)
+		}
+		to, err := time.Parse(tsFormat, end)
+		if err != nil {
+			return nil, fmt.Errorf("cycle of %s: %w", k.Machine, err)
+		}
+		out[k] = append(out[k], to.Sub(from))
+	}
+	return out, rows.Err()
+}

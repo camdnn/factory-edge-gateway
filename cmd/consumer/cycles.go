@@ -269,6 +269,7 @@ type CycleRow struct {
 	Learning  int           `json:"learning"`           // non-Interrupted Cycles so far, up to learn_from
 	LearnFrom int           `json:"learn_from"`         // how many the Baseline will be learned from
 	Baseline  float64       `json:"baseline,omitempty"` // seconds; absent while Learning
+	Drifting  bool          `json:"drifting,omitempty"` // see GLOSSARY.md
 	Recent    []RecentCycle `json:"recent"`             // newest first
 }
 
@@ -281,8 +282,9 @@ type RecentCycle struct {
 
 // cycleRows groups recent Cycles (newest first) into one row per machine and
 // Program, sorted by name, each judged against its Program's Baseline in learning.
-// uninterrupted is each one's count of non-Interrupted Cycles.
-func cycleRows(recent []Cycle, uninterrupted map[ProgramKey]int, learning map[string]Learning) []CycleRow {
+// uninterrupted is each one's count of non-Interrupted Cycles, and since the times of
+// those since its Baseline, oldest first, which decide whether it is Drifting.
+func cycleRows(recent []Cycle, uninterrupted map[ProgramKey]int, learning map[string]Learning, since map[ProgramKey][]time.Duration) []CycleRow {
 	byProgram := map[ProgramKey]*CycleRow{}
 	for _, c := range recent {
 		k := ProgramKey{Machine: c.Machine, Program: c.Program}
@@ -291,7 +293,7 @@ func cycleRows(recent []Cycle, uninterrupted map[ProgramKey]int, learning map[st
 		if r == nil {
 			r = &CycleRow{Machine: c.Machine, Program: c.Program, Learning: min(uninterrupted[k], cyclesToLearn), LearnFrom: cyclesToLearn}
 			if b != nil {
-				r.Learning, r.Baseline = b.LearnedFrom, b.Time.Seconds()
+				r.Learning, r.Baseline, r.Drifting = b.LearnedFrom, b.Time.Seconds(), drifting(since[k], b.Time)
 			}
 			byProgram[k] = r
 		}
@@ -305,4 +307,30 @@ func cycleRows(recent []Cycle, uninterrupted map[ProgramKey]int, learning map[st
 		return cmp.Or(cmp.Compare(a.Machine, b.Machine), cmp.Compare(a.Program, b.Program))
 	})
 	return rows
+}
+
+const (
+	driftWindow = 5  // how many recent Cycles Drifting judges; odd, so their median is the middle one
+	driftAbove  = 10 // how far, in percent, their median must be above the Baseline
+	driftLonger = 4  // how many of them must be longer than the Cycle before to start Drifting
+)
+
+// drifting reports whether a Program is Drifting (see GLOSSARY.md), given the times of its
+// non-Interrupted Cycles since its Baseline b was learned, oldest first.
+func drifting(times []time.Duration, b time.Duration) bool {
+	on := false
+	// the first window needs a Cycle before it, to tell whether its first Cycle was longer
+	for end := driftWindow + 1; end <= len(times); end++ {
+		window := slices.Clone(times[end-driftWindow : end])
+		longer := 0
+		for i := end - driftWindow; i < end; i++ {
+			if times[i] > times[i-1] {
+				longer++
+			}
+		}
+		slices.Sort(window)
+		// once started it stays while the median alone is high: a worn tool that stopped getting worse is still worn
+		on = window[driftWindow/2]*100 > b*(100+driftAbove) && (on || longer >= driftLonger)
+	}
+	return on
 }
