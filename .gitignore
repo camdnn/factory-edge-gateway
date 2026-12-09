@@ -1,4 +1,4 @@
 *.db*
 edge-cursor.json*
 .claude/settings.local.json
-learn/learning-records/
+learn/
