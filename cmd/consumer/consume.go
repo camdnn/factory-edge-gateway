@@ -41,11 +41,12 @@ func (s *pipelineState) flowing(now time.Time) bool {
 // consume reads observations and gap events from Kafka until ctx is done, stores
 // them, then commits their offsets, keeping Lag and Last received in state.
 // newClient is called again whenever a topic is recreated.
-func consume(ctx context.Context, newClient func() *kgo.Client, topic, gapsTopic string, store *Store, state *pipelineState) {
+func consume(ctx context.Context, newClient func() *kgo.Client, gapsTopic string, store *Store, state *pipelineState) {
 	kc := newClient()
 	defer func() { kc.Close() }()
 
-	partitionLag := map[int32]int64{}
+	// by topic and partition: each edge's observations topic numbers its partitions from 0
+	partitionLag := map[string]map[int32]int64{}
 	for {
 		fetches := kc.PollFetches(ctx)
 		if ctx.Err() != nil || fetches.IsClientClosed() {
@@ -85,8 +86,11 @@ func consume(ctx context.Context, newClient func() *kgo.Client, topic, gapsTopic
 				}
 			}
 			// lag: what Kafka holds beyond the last record we just read
-			if p.Topic == topic && len(p.Records) > 0 {
-				partitionLag[p.Partition] = p.HighWatermark - p.Records[len(p.Records)-1].Offset - 1
+			if p.Topic != gapsTopic && len(p.Records) > 0 {
+				if partitionLag[p.Topic] == nil {
+					partitionLag[p.Topic] = map[int32]int64{}
+				}
+				partitionLag[p.Topic][p.Partition] = p.HighWatermark - p.Records[len(p.Records)-1].Offset - 1
 			}
 		})
 
@@ -111,8 +115,10 @@ func consume(ctx context.Context, newClient func() *kgo.Client, topic, gapsTopic
 		}
 		if len(records) > 0 {
 			var lag int64
-			for _, l := range partitionLag {
-				lag += l
+			for _, partitions := range partitionLag {
+				for _, l := range partitions {
+					lag += l
+				}
 			}
 			state.lag.Store(lag)
 			state.lastReceived.Store(time.Now().UnixNano())

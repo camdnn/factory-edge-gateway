@@ -30,8 +30,8 @@ Real machines (MTConnect agent)      Raspberry Pi 4                       Laptop
 ```
 
 - **Edge agent** (`cmd/edge`, on the Pi): polls a real MTConnect agent and
-  writes every observation to the Kafka topic `mtconnect.observations`, keyed
-  by machine so each machine's events stay in order.
+  writes every observation to its own Kafka topic (`mtconnect.observations`
+  for the demo agent), keyed by machine so each machine's events stay in order.
 - **Kafka** (on the Pi): buffers everything for 24 hours, so the laptop can be
   offline and catch up later.
 - **Consumer** (`cmd/consumer`, on the laptop): reads over Tailscale, stores
@@ -39,7 +39,9 @@ Real machines (MTConnect agent)      Raspberry Pi 4                       Laptop
   (execution state, spindle speed, part count, alarms).
 - **Simulator** (`cmd/simulation`): a full MTConnect agent (`/current`,
   `/sample`) for one simulated machine, `SIM-MILL`, running two Programs in
-  batches of 10 parts. Useful for offline development (ADR 0003).
+  batches of 10 parts. Under the compose profile `sim`, a second edge reads it
+  into its own topic `sim.observations`, and the consumer reads both topics, so
+  `SIM-MILL` shows on the board beside the real machines (ADR 0003).
 
 ## Real data
 
@@ -109,7 +111,13 @@ On the laptop (joined to the same tailnet):
 go run ./cmd/consumer -brokers <pi-name>.<tailnet>.ts.net:9092 -continuous-cycle-timing=OKUMA
 ```
 
-The simulator on its own:
+With the simulator and its own edge (the `sim` profile; plain `up` leaves them out):
+
+```sh
+docker compose -f deploy/pi/docker-compose.yml --profile sim up -d --build
+```
+
+Its port is published on 127.0.0.1 only. The simulator on its own:
 
 ```sh
 go run ./cmd/simulation/

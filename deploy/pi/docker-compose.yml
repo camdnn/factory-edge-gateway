@@ -3,6 +3,10 @@
 #   PI_TAILNET_NAME=mypi.tailnet-name.ts.net PI_TAILSCALE_IP=$(tailscale ip -4) docker compose up -d
 #
 # With no variables set, Kafka is only reachable on localhost (handy for testing on a laptop).
+#
+# The sim profile adds the simulator (SIM-MILL) and a second edge reading it:
+#
+#   docker compose --profile sim up -d --build
 x-logging: &logging
   # cap logs on the SD card: the edge agent logs about once a second
   driver: json-file
@@ -61,6 +65,37 @@ services:
     volumes:
       - edge-state:/var/lib/edge
 
+  sim:
+    profiles: [sim]
+    build:
+      context: ../..
+      dockerfile: deploy/pi/Dockerfile
+    restart: unless-stopped
+    logging: *logging
+    entrypoint: ["/simulation"]
+    command: ["-addr=:8080"]
+    ports:
+      # localhost only: nothing outside this machine may reach the simulator's control port
+      - "127.0.0.1:8080:8080"
+
+  sim-edge:
+    profiles: [sim]
+    build:
+      context: ../..
+      dockerfile: deploy/pi/Dockerfile
+    restart: unless-stopped
+    logging: *logging
+    depends_on: [kafka, sim]
+    command:
+      - -agent=http://sim:8080
+      - -brokers=kafka:19092
+      # its own topic, so neither edge can recover the other's cursor from Kafka; Gaps share pipeline.gaps
+      - -topic=sim.observations
+      - -state=/var/lib/edge/cursor.json
+    volumes:
+      - sim-edge-state:/var/lib/edge
+
 volumes:
   kafka-data:
   edge-state:
+  sim-edge-state:

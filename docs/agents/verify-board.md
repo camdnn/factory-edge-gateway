@@ -39,6 +39,26 @@ The cursor lives in `pi_edge-state` at `/var/lib/edge/cursor.json` as `{"instanc
 
 The last two cases change local data: a Gap event lands on `pipeline.gaps`, and the first-run case erases the topic.
 
+## Simulator
+
+The `sim` profile adds two services to the stack: `sim`, the simulator serving `SIM-MILL` (ADR 0003) on `127.0.0.1:8080` only, and `sim-edge`, a second edge reading it. `sim-edge` keeps its cursor in its own volume `pi_sim-edge-state` and writes to its own topic `sim.observations`, so neither edge can recover the other's cursor from Kafka. Both edges write Gaps to `pipeline.gaps`. The consumer reads `mtconnect.observations` and `sim.observations` by default (`-topic` takes a comma-separated list).
+
+```sh
+docker compose -f deploy/pi/docker-compose.yml --profile sim up -d --build   # adds pi-sim-1 and pi-sim-edge-1
+```
+
+Every `docker compose` command that touches `sim` or `sim-edge` needs `--profile sim`. Read the newest start of `sim-edge` as in "Edge cursor recovery" above, with `pi-sim-edge-1` in place of `pi-edge-1`.
+
+| Case | Setup | Expect |
+| --- | --- | --- |
+| Opt-in | `docker compose -f deploy/pi/docker-compose.yml config --services`, then the same with `--profile sim` | `kafka` and `edge` only; with the profile also `sim` and `sim-edge` |
+| Localhost only | `docker ps --format '{{.Names}} {{.Ports}}'` | `pi-sim-1 127.0.0.1:8080->8080/tcp`; `curl -s localhost:8080/current` answers on the laptop |
+| Through the pipeline | Run the consumer as the README does and open the board | A `SIM-MILL` machine row with its Machine status. After a few 20 s parts, a `SIM-MILL` row in the Cycle monitor reading Learning (n/10) |
+| Lost cursor | `docker compose -f deploy/pi/docker-compose.yml --profile sim rm -sf sim-edge`, then `docker volume rm pi_sim-edge-state`, then `up -d sim-edge` with the profile | `recovered from Kafka`, with the `instanceId` from `curl -s localhost:8080/current`, never the demo agent's; no `GAP` |
+| Simulator restart | `docker compose -f deploy/pi/docker-compose.yml --profile sim restart sim` | A `read agent: ... connection refused` line or two, then `GAP: agent restarted`. The board shows the Gap and the Pipeline verdict is Degraded for a while |
+
+Checked on 2026-12-08 against a fresh consumer database: every case above. `SIM-MILL` showed OK beside `OKUMA` and `Mazak`, and its first two BRACKET Cycles took 19 to 20 s.
+
 ## Cycles
 
 Unit tests cover the Cycle rules (`cmd/consumer/cycles_test.go`) and housekeeping working through stored observations (`cmd/consumer/store_test.go`). These steps check the real feed, a restart and a rebuild. Run the consumer as the README does, with `-continuous-cycle-timing=OKUMA`, and read Cycles from the board or the database:

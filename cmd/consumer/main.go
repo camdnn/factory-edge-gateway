@@ -20,7 +20,7 @@ import (
 
 func main() {
 	brokers := flag.String("brokers", "localhost:9092", "comma-separated Kafka brokers, e.g. pi.tailnet.ts.net:9092")
-	topic := flag.String("topic", "mtconnect.observations", "Kafka topic")
+	topics := flag.String("topic", "mtconnect.observations,sim.observations", "comma-separated Kafka topics of observations, one per edge")
 	gapsTopic := flag.String("gaps-topic", "pipeline.gaps", "Kafka topic for gap events (see docs/adr/0001)")
 	group := flag.String("group", "laptop", "Kafka consumer group")
 	dbPath := flag.String("db", "observations.db", "SQLite database file")
@@ -42,7 +42,7 @@ func main() {
 		kc, err := kgo.NewClient(
 			kgo.SeedBrokers(seeds...),
 			kgo.ConsumerGroup(*group),
-			kgo.ConsumeTopics(*topic, *gapsTopic),
+			kgo.ConsumeTopics(append(list(*topics), *gapsTopic)...),
 			kgo.DisableAutoCommit(),
 			// if Kafka loses data, re-read everything it still has; the store ignores duplicates
 			kgo.ConsumeResetOffset(kgo.NewOffset().AtStart()),
@@ -63,12 +63,21 @@ func main() {
 	}
 	defer pinger.Close()
 	continuous := map[string]bool{}
-	for _, m := range strings.Split(*continuousTiming, ",") {
-		if m = strings.TrimSpace(m); m != "" {
-			continuous[m] = true
-		}
+	for _, m := range list(*continuousTiming) {
+		continuous[m] = true
 	}
 	go housekeep(ctx, store, &state, pinger, continuous)
 
-	consume(ctx, newClient, *topic, *gapsTopic, store, &state)
+	consume(ctx, newClient, *gapsTopic, store, &state)
+}
+
+// list splits a comma-separated flag value, dropping blanks.
+func list(s string) []string {
+	var l []string
+	for _, v := range strings.Split(s, ",") {
+		if v = strings.TrimSpace(v); v != "" {
+			l = append(l, v)
+		}
+	}
+	return l
 }
