@@ -1,5 +1,7 @@
 # Factory Edge Gateway
 
+[![check](https://github.com/camdnn/factory-edge-gateway/actions/workflows/check.yml/badge.svg)](https://github.com/camdnn/factory-edge-gateway/actions/workflows/check.yml)
+
 An edge agent for factory machines, written in Go and built to run on a
 Raspberry Pi. It reads machine state over industrial protocols, translates
 every machine into one common format, and reports what changes.
